@@ -1,0 +1,42 @@
+name: Build macOS binary
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Set up Rust
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build HaoMCRes
+        run: |
+          npm ci
+          npm run tauri build -- --no-bundle --target universal-apple-darwin
+
+      - name: Verify and archive the executable
+        run: |
+          output=src-tauri/target/universal-apple-darwin/release
+          lipo -verify_arch arm64 x86_64 "$output/haomcres"
+          tar -czf HaoMCRes-macos-universal.tar.gz -C "$output" haomcres
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: HaoMCRes-macos-universal.tar.gz
+          archive: false
+          if-no-files-found: error
