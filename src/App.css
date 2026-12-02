@@ -12,15 +12,17 @@ button {
 }
 
 .instances {
-  max-width: 40rem;
-  margin: 1.5rem auto;
-  padding-inline: 1rem;
+  max-width: 32rem;
+  margin: 1.5rem clamp(0.75rem, 4vw, 2rem) 0;
   text-align: left;
 }
 
 .instances ul {
+  margin: 0;
   padding: 0;
   list-style: none;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: 0.5rem;
 }
 
 .instances li {
@@ -28,7 +30,11 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
-  padding-block: 0.5rem;
+  padding: 0.75rem;
+}
+
+.instances li + li {
+  border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent);
 }
 
 .instances li span {
