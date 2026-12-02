@@ -45,40 +45,39 @@ function App() {
 
   return (
     <main>
-      <h1>HaoMCRes</h1>
-      <button type="button" onClick={chooseInstance} disabled={isChoosing}>
-        选择游戏实例文件夹
-      </button>
-      {error && <p role="alert">{error}</p>}
-
-      <section className="instances" aria-labelledby="instances-heading">
-        <h2 id="instances-heading">已选游戏实例</h2>
-        {instance ? (
-          <div className="instance-folder">
-            <span>{instance.folder}</span>
+      <header className="instance-bar">
+        <h1>已选游戏实例</h1>
+        <button type="button" onClick={chooseInstance} disabled={isChoosing}>
+          选择游戏实例文件夹
+        </button>
+        {instance && (
+          <>
+            <span className="instance-path" title={instance.folder}>{instance.folder}</span>
             <button type="button" onClick={() => setInstance(null)}>
               取消选择
             </button>
-          </div>
-        ) : <p>尚未选择文件夹。</p>}
-      </section>
+          </>
+        )}
+      </header>
+      <hr className="section-divider" />
 
-      {instance && (
-        <section className="instances" aria-labelledby="saves-heading">
-          <h2 id="saves-heading">存档</h2>
-          {instance.saves === undefined ? (
-            <p role="status">正在读取存档…</p>
-          ) : instance.saves === null ? (
-            <p role="alert">无法读取存档目录。</p>
-          ) : instance.saves.length === 0 ? (
-            <p>该实例没有存档。</p>
-          ) : (
-            <ul>
-              {instance.saves.map((save) => <li key={save}>{save}</li>)}
-            </ul>
-          )}
-        </section>
-      )}
+      <section className="saves" aria-labelledby="saves-heading">
+        {error && <p role="alert">{error}</p>}
+        <h2 id="saves-heading">存档</h2>
+        {!instance ? (
+          <p>请先选择游戏实例。</p>
+        ) : instance.saves === undefined ? (
+          <p role="status">正在读取存档…</p>
+        ) : instance.saves === null ? (
+          <p role="alert">无法读取存档目录。</p>
+        ) : instance.saves.length === 0 ? (
+          <p>该实例没有存档。</p>
+        ) : (
+          <ul>
+            {instance.saves.map((save) => <li key={save}>{save}</li>)}
+          </ul>
+        )}
+      </section>
     </main>
   );
 }

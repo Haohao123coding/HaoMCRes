@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="10 -1 108 108" role="img" aria-labelledby="title">
   <title id="title">Grass block with Res lettering</title>
   <defs>
     <path id="grass" d="M20 30 64 6l44 24v15L64 69 20 45z"/>
@@ -19,9 +19,10 @@
       <path d="M64 54v15" stroke-width="2.8"/>
     </g>
   </g>
-  <g fill="#AAAAAA" stroke="#383838" stroke-width="0.7" stroke-linejoin="miter" paint-order="stroke fill" transform="translate(19 38) scale(6)">
+  <!-- Each lettering grid cell is 2 × 2 pixels at the 32-pixel icon size. -->
+  <g fill="#E4E4E4" stroke="#303030" stroke-width="0.55" stroke-linejoin="miter" paint-order="stroke fill" transform="translate(16.75 36.125) scale(6.75)">
     <path d="M0 0h3v1H0z M0 1h1v1H0z M3 1h1v1H3z M0 2h3v1H0z M0 3h1v2H0z M2 3h1v1H2z M3 4h1v1H3z"/>
-    <path transform="translate(5.5)" d="M1 0h2v1H1z M0 1h1v1H0z M3 1h1v1H3z M0 2h4v1H0z M0 3h1v1H0z M1 4h3v1H1z"/>
-    <path transform="translate(11)" d="M1 0h3v1H1z M0 1h1v1H0z M1 2h2v1H1z M3 3h1v1H3z M0 4h3v1H0z"/>
+    <path transform="translate(5)" d="M1 0h2v1H1z M0 1h1v1H0z M3 1h1v1H3z M0 2h4v1H0z M0 3h1v1H0z M1 4h3v1H1z"/>
+    <path transform="translate(10)" d="M1 0h3v1H1z M0 1h1v1H0z M1 2h2v1H1z M3 3h1v1H3z M0 4h3v1H0z"/>
   </g>
 </svg>
