@@ -1,0 +1,44 @@
+name: Build Linux binary
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Set up Rust
+        run: |
+          rustup update stable
+          rustup default stable
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libwebkit2gtk-4.1-dev \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Build HaoMCRes
+        run: |
+          npm ci
+          npm run tauri build -- --no-bundle
+
+      - name: Archive the executable
+        run: tar -czf HaoMCRes-linux-x86_64.tar.gz -C src-tauri/target/release haomcres
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: HaoMCRes-linux-x86_64.tar.gz
+          archive: false
+          if-no-files-found: error
