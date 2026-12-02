@@ -1,34 +1,69 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { type CSSProperties, type KeyboardEvent, type PointerEvent, useRef, useState } from "react";
+import { type CSSProperties, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import "./App.css";
 
 type Instance = {
   folder: string;
-  saves?: string[] | null;
 };
+
+const resourceLabels = { saves: "存档", mods: "模组", blueprints: "蓝图" };
+type ResourceCategory = keyof typeof resourceLabels;
+type ResourceFile = { name: string; relativePath: string; sizeBytes: number };
+type Resource = { kind: "save"; name: string } | (ResourceFile & { kind: "file" });
 
 type SaveDetails = {
   name: string | null;
   version: string | null;
   dataVersion: number | null;
   gameMode: number | null;
+  difficulty: string;
   hardcore: boolean;
+  difficultyLocked: boolean;
+  allowCommands: boolean;
+  spawn: {
+    dimension: string;
+    pos: [number, number, number];
+    pitch: number;
+    yaw: number;
+  };
+  timeTicks: string;
   lastPlayed: number | null;
 };
 
-type SelectedSave = {
-  folder: string;
+type SelectedResource = {
+  item: Resource;
   details?: SaveDetails | null;
 };
 
 const gameModes = ["生存", "创造", "冒险", "旁观"];
+const difficultyNames = new Map([
+  ["peaceful", "和平"],
+  ["easy", "简单"],
+  ["normal", "普通"],
+  ["hard", "困难"],
+]);
 const minListWidth = 25;
 const maxListWidth = 75;
 const dateTimeFormat = new Intl.DateTimeFormat("zh-CN", {
   dateStyle: "medium",
   timeStyle: "short",
 });
+const sizeFormat = new Intl.NumberFormat("zh-CN");
+
+function resourceKey(resource: Resource) {
+  return resource.kind === "save" ? resource.name : resource.relativePath;
+}
+
+async function readResources(instancePath: string, category: ResourceCategory): Promise<Resource[]> {
+  if (category === "saves") {
+    const names = await invoke<string[]>("list_saves", { instancePath });
+    return names.map((name) => ({ kind: "save", name }));
+  }
+
+  const files = await invoke<ResourceFile[]>("list_resource_files", { instancePath, kind: category });
+  return files.map((file) => ({ ...file, kind: "file" }));
+}
 
 function formatLastPlayed(timestamp: number | null) {
   if (timestamp === null || timestamp <= 0) {
@@ -54,23 +89,92 @@ function SaveInfo({ details }: { details: SaveDetails }) {
       <dd>{details.name || "未知"}</dd>
       <dt>游戏版本</dt>
       <dd>{version}</dd>
+      <dt>数据版本</dt>
+      <dd>{details.dataVersion ?? -1}</dd>
       <dt>默认游戏模式</dt>
-      <dd>{details.hardcore ? `${mode}（极限）` : mode}</dd>
+      <dd>{mode}</dd>
+      <dt>难度</dt>
+      <dd>{difficultyNames.get(details.difficulty) ?? details.difficulty}</dd>
+      <dt>极限模式</dt>
+      <dd>{details.hardcore ? "开启" : "关闭"}</dd>
+      <dt>难度锁定</dt>
+      <dd>{details.difficultyLocked ? "是" : "否"}</dd>
+      <dt>允许命令</dt>
+      <dd>{details.allowCommands ? "是" : "否"}</dd>
+      <dt>出生点维度</dt>
+      <dd>{details.spawn.dimension}</dd>
+      <dt>出生点坐标</dt>
+      <dd>{details.spawn.pos.join(", ")}</dd>
+      <dt>出生点俯仰角</dt>
+      <dd>{details.spawn.pitch}°</dd>
+      <dt>出生点偏航角</dt>
+      <dd>{details.spawn.yaw}°</dd>
+      <dt>游戏时间</dt>
+      <dd>{details.timeTicks} 刻</dd>
       <dt>上次游玩</dt>
       <dd>{formatLastPlayed(details.lastPlayed)}</dd>
     </dl>
   );
 }
 
+function ResourceInfo({ selection }: { selection: SelectedResource }) {
+  const { item, details } = selection;
+  if (item.kind === "file") {
+    return (
+      <dl className="save-fields">
+        <dt>相对路径</dt>
+        <dd>{item.relativePath}</dd>
+        <dt>文件大小</dt>
+        <dd>{sizeFormat.format(item.sizeBytes)} 字节</dd>
+      </dl>
+    );
+  }
+  if (details === undefined) {
+    return <p role="status">正在读取存档信息…</p>;
+  }
+  if (details === null) {
+    return <p role="alert">无法读取该存档的 level.dat。</p>;
+  }
+  return <SaveInfo details={details} />;
+}
+
 function App() {
   const [instance, setInstance] = useState<Instance | null>(null);
-  const [selectedSave, setSelectedSave] = useState<SelectedSave | null>(null);
+  const [category, setCategory] = useState<ResourceCategory>("saves");
+  const [resources, setResources] = useState<Resource[] | null>();
+  const [selection, setSelection] = useState<SelectedResource | null>(null);
   const [isChoosing, setIsChoosing] = useState(false);
   const [error, setError] = useState("");
   const [listWidth, setListWidth] = useState(40);
   const [isResizing, setIsResizing] = useState(false);
   const workspaceRef = useRef<HTMLDivElement>(null);
   const resizeOffset = useRef(0);
+  const resourceLabel = resourceLabels[category];
+
+  useEffect(() => {
+    if (!instance) {
+      return;
+    }
+
+    let active = true;
+    readResources(instance.folder, category)
+      .then((items) => {
+        if (active) setResources(items);
+      })
+      .catch((error) => {
+        if (active) {
+          console.error("Failed to read instance resources", error);
+          setResources(null);
+        }
+      });
+
+    return () => { active = false; };
+  }, [instance, category]);
+
+  function resetResources() {
+    setResources(undefined);
+    setSelection(null);
+  }
 
   async function chooseInstance() {
     setIsChoosing(true);
@@ -87,14 +191,7 @@ function App() {
       }
 
       setInstance({ folder: selected });
-      setSelectedSave(null);
-      let saves: string[] | null = null;
-      try {
-        saves = await invoke<string[]>("list_saves", { instancePath: selected });
-      } catch (error) {
-        console.error("Failed to read instance saves", error);
-      }
-      setInstance((current) => current?.folder === selected ? { folder: selected, saves } : current);
+      resetResources();
     } catch (error) {
       console.error("Failed to open the instance folder picker", error);
       setError("无法打开文件夹选择器，请重试。");
@@ -105,20 +202,23 @@ function App() {
 
   function clearInstance() {
     setInstance(null);
-    setSelectedSave(null);
+    resetResources();
   }
 
-  async function selectSave(instancePath: string, folder: string) {
-    const selection: SelectedSave = { folder };
-    setSelectedSave(selection);
+  async function selectResource(instancePath: string, item: Resource) {
+    const nextSelection: SelectedResource = { item };
+    setSelection(nextSelection);
+    if (item.kind === "file") {
+      return;
+    }
 
     let details: SaveDetails | null = null;
     try {
-      details = await invoke<SaveDetails>("read_save_details", { instancePath, saveFolder: folder });
+      details = await invoke<SaveDetails>("read_save_details", { instancePath, saveFolder: item.name });
     } catch (error) {
       console.error("Failed to read save details", error);
     }
-    setSelectedSave((current) => current === selection ? { folder, details } : current);
+    setSelection((current) => current === nextSelection ? { item, details } : current);
   }
 
   function startResize(event: PointerEvent<HTMLDivElement>) {
@@ -186,28 +286,43 @@ function App() {
         style={{ "--save-list-width": `${listWidth}%` } as CSSProperties}
         data-resizing={isResizing || undefined}
       >
-        <section className="saves" id="save-list-panel" aria-labelledby="saves-heading">
-          <h2 id="saves-heading">存档</h2>
-          <div className="panel-scroll" key={instance?.folder}>
+        <section className="saves" id="save-list-panel" aria-label="资源列表">
+          <div className="resource-picker">
+            <select
+              className="resource-category"
+              aria-label="资源类型"
+              value={category}
+              onChange={(event) => {
+                setCategory(event.target.value as ResourceCategory);
+                resetResources();
+              }}
+            >
+              {Object.entries(resourceLabels).map(([value, label]) => (
+                <option key={value} value={value}>{label}</option>
+              ))}
+            </select>
+          </div>
+          <div className="panel-scroll" key={JSON.stringify([instance?.folder, category])}>
             {error && <p role="alert">{error}</p>}
             {!instance ? (
               <p>请先选择游戏实例。</p>
-            ) : instance.saves === undefined ? (
-              <p role="status">正在读取存档…</p>
-            ) : instance.saves === null ? (
-              <p role="alert">无法读取存档目录。</p>
-            ) : instance.saves.length === 0 ? (
-              <p>该实例没有存档。</p>
+            ) : resources === undefined ? (
+              <p role="status">正在读取{resourceLabel}…</p>
+            ) : resources === null ? (
+              <p role="alert">无法读取{resourceLabel}目录。</p>
+            ) : resources.length === 0 ? (
+              <p>该实例没有{resourceLabel}。</p>
             ) : (
               <ul>
-                {instance.saves.map((save) => (
-                  <li key={save}>
+                {resources.map((item) => (
+                  <li key={resourceKey(item)}>
                     <button
                       type="button"
-                      aria-pressed={selectedSave?.folder === save}
-                      onClick={() => selectSave(instance.folder, save)}
+                      aria-pressed={selection?.item === item}
+                      title={item.kind === "file" ? item.relativePath : undefined}
+                      onClick={() => selectResource(instance.folder, item)}
                     >
-                      {save}
+                      {item.name}
                     </button>
                   </li>
                 ))}
@@ -219,7 +334,7 @@ function App() {
         <div
           className="panel-divider"
           role="separator"
-          aria-label="调整存档列表宽度"
+          aria-label="调整资源列表宽度"
           aria-orientation="vertical"
           aria-controls="save-list-panel"
           aria-valuemin={minListWidth}
@@ -233,21 +348,15 @@ function App() {
         />
 
         <section className="save-details" aria-labelledby="save-details-heading">
-          <h2 id="save-details-heading">存档信息</h2>
-          <div className="panel-scroll" key={selectedSave?.folder} tabIndex={selectedSave ? 0 : undefined}>
-            {selectedSave ? (
+          <h2 id="save-details-heading">{resourceLabel}信息</h2>
+          <div className="panel-scroll" key={selection ? resourceKey(selection.item) : undefined} tabIndex={selection ? 0 : undefined}>
+            {selection ? (
               <>
-                <p className="save-folder">{selectedSave.folder}</p>
-                {selectedSave.details === undefined ? (
-                  <p role="status">正在读取存档信息…</p>
-                ) : selectedSave.details === null ? (
-                  <p role="alert">无法读取该存档的 level.dat。</p>
-                ) : (
-                  <SaveInfo details={selectedSave.details} />
-                )}
+                <p className="save-folder">{selection.item.name}</p>
+                <ResourceInfo selection={selection} />
               </>
             ) : (
-              <p>选择一个存档查看信息。</p>
+              <p>选择一个{resourceLabel}查看信息。</p>
             )}
           </div>
         </section>

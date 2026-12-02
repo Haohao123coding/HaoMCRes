@@ -15,8 +15,21 @@ pub struct SaveDetails {
     version: Option<String>,
     data_version: Option<i32>,
     game_mode: Option<i32>,
+    difficulty: String,
     hardcore: bool,
+    difficulty_locked: bool,
+    allow_commands: bool,
+    spawn: SpawnDetails,
+    time_ticks: String,
     last_played: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct SpawnDetails {
+    dimension: String,
+    pos: [i32; 3],
+    pitch: f32,
+    yaw: f32,
 }
 
 #[derive(Deserialize)]
@@ -32,9 +45,37 @@ struct LevelData {
     version: Option<LevelVersion>,
     data_version: Option<i32>,
     game_type: Option<i32>,
+    difficulty: Option<i8>,
+    difficulty_locked: Option<i8>,
+    #[serde(rename = "difficulty_settings")]
+    difficulty_settings: Option<DifficultySettings>,
     #[serde(rename = "hardcore")]
     hardcore: Option<i8>,
+    #[serde(rename = "allowCommands")]
+    allow_commands: Option<i8>,
+    #[serde(rename = "spawn")]
+    spawn: Option<SpawnData>,
+    spawn_x: Option<i32>,
+    spawn_y: Option<i32>,
+    spawn_z: Option<i32>,
+    spawn_angle: Option<f32>,
+    time: Option<i64>,
     last_played: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+struct DifficultySettings {
+    difficulty: Option<String>,
+    hardcore: Option<i8>,
+    locked: Option<i8>,
+}
+
+#[derive(Default, Deserialize)]
+struct SpawnData {
+    dimension: Option<String>,
+    pos: Option<fastnbt::IntArray>,
+    pitch: Option<f32>,
+    yaw: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -101,12 +142,48 @@ pub fn read_save_details(instance_path: &Path, save_folder: &str) -> io::Result<
 
     let LevelFile { data } = fastnbt::from_bytes(&level_bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let settings = data.difficulty_settings.unwrap_or_default();
+    let difficulty = settings.difficulty.unwrap_or_else(|| {
+        match data.difficulty {
+            Some(0) => "peaceful",
+            Some(1) => "easy",
+            Some(3) => "hard",
+            _ => "normal",
+        }
+        .to_owned()
+    });
+    let spawn = data.spawn.unwrap_or_default();
     Ok(SaveDetails {
         name: data.level_name,
         version: data.version.and_then(|version| version.name),
         data_version: data.data_version,
         game_mode: data.game_type,
-        hardcore: data.hardcore == Some(1),
+        difficulty,
+        hardcore: settings.hardcore.or(data.hardcore).unwrap_or_default() != 0,
+        difficulty_locked: settings
+            .locked
+            .or(data.difficulty_locked)
+            .unwrap_or_default()
+            != 0,
+        allow_commands: data
+            .allow_commands
+            .map_or(data.game_type == Some(1), |enabled| enabled != 0),
+        spawn: SpawnDetails {
+            dimension: spawn
+                .dimension
+                .unwrap_or_else(|| "minecraft:overworld".to_owned()),
+            pos: spawn
+                .pos
+                .and_then(|pos| pos.into_inner().try_into().ok())
+                .unwrap_or([
+                    data.spawn_x.unwrap_or_default(),
+                    data.spawn_y.unwrap_or_default(),
+                    data.spawn_z.unwrap_or_default(),
+                ]),
+            pitch: spawn.pitch.unwrap_or_default(),
+            yaw: spawn.yaw.or(data.spawn_angle).unwrap_or_default(),
+        },
+        time_ticks: data.time.unwrap_or_default().to_string(),
         last_played: data.last_played,
     })
 }

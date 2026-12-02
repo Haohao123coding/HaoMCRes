@@ -98,9 +98,42 @@ body {
   font-size: 1.125rem;
 }
 
-.saves h2 {
-  margin: 0;
-  padding: 0.75rem 1rem;
+.resource-picker {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.resource-picker::after {
+  position: absolute;
+  top: 50%;
+  inset-inline-end: 1rem;
+  width: 0.625rem;
+  height: 0.625rem;
+  border-right: 2px solid CanvasText;
+  border-bottom: 2px solid CanvasText;
+  transform: translateY(-70%) rotate(45deg);
+  pointer-events: none;
+  content: "";
+}
+
+.resource-picker:has(.resource-category:open)::after {
+  transform: translateY(-30%) rotate(225deg);
+}
+
+.resource-category {
+  display: block;
+  width: 100%;
+  padding: 0.75rem 2.5rem 0.75rem 1rem;
+  border: 0;
+  appearance: none;
+  background: Canvas;
+  color: CanvasText;
+  font: 700 1.125rem system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.resource-category:focus-visible {
+  outline-offset: -2px;
 }
 
 .panel-scroll {

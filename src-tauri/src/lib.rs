@@ -1,9 +1,23 @@
+mod resources;
 mod saves;
 
 #[tauri::command]
 async fn list_saves(instance_path: String) -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         saves::list_saves(std::path::Path::new(&instance_path))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn list_resource_files(
+    instance_path: String,
+    kind: resources::ResourceKind,
+) -> Result<Vec<resources::ResourceFile>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        resources::list_resource_files(std::path::Path::new(&instance_path), kind)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -37,6 +51,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             list_saves,
+            list_resource_files,
             read_save_details
         ])
         .run(tauri::generate_context!())
