@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { useState } from "react";
+import { type CSSProperties, type KeyboardEvent, type PointerEvent, useRef, useState } from "react";
 import "./App.css";
 
 type Instance = {
@@ -23,6 +23,8 @@ type SelectedSave = {
 };
 
 const gameModes = ["生存", "创造", "冒险", "旁观"];
+const minListWidth = 25;
+const maxListWidth = 75;
 const dateTimeFormat = new Intl.DateTimeFormat("zh-CN", {
   dateStyle: "medium",
   timeStyle: "short",
@@ -34,6 +36,10 @@ function formatLastPlayed(timestamp: number | null) {
   }
   const date = new Date(timestamp);
   return Number.isNaN(date.getTime()) ? "未知" : dateTimeFormat.format(date);
+}
+
+function clampListWidth(width: number) {
+  return Math.min(maxListWidth, Math.max(minListWidth, width));
 }
 
 function SaveInfo({ details }: { details: SaveDetails }) {
@@ -61,6 +67,10 @@ function App() {
   const [selectedSave, setSelectedSave] = useState<SelectedSave | null>(null);
   const [isChoosing, setIsChoosing] = useState(false);
   const [error, setError] = useState("");
+  const [listWidth, setListWidth] = useState(40);
+  const [isResizing, setIsResizing] = useState(false);
+  const workspaceRef = useRef<HTMLDivElement>(null);
+  const resizeOffset = useRef(0);
 
   async function chooseInstance() {
     setIsChoosing(true);
@@ -111,8 +121,49 @@ function App() {
     setSelectedSave((current) => current === selection ? { folder, details } : current);
   }
 
+  function startResize(event: PointerEvent<HTMLDivElement>) {
+    if (!event.isPrimary || event.button !== 0) {
+      return;
+    }
+
+    const divider = event.currentTarget;
+    resizeOffset.current = event.clientX - divider.getBoundingClientRect().left;
+    divider.setPointerCapture(event.pointerId);
+    setIsResizing(true);
+  }
+
+  function resizeFromPointer(event: PointerEvent<HTMLDivElement>) {
+    if (!event.currentTarget.hasPointerCapture(event.pointerId) || !workspaceRef.current) {
+      return;
+    }
+
+    const workspace = workspaceRef.current.getBoundingClientRect();
+    const listPixels = event.clientX - workspace.left - resizeOffset.current;
+    setListWidth(clampListWidth((listPixels / workspace.width) * 100));
+  }
+
+  function resizeFromKeyboard(event: KeyboardEvent<HTMLDivElement>) {
+    switch (event.key) {
+      case "ArrowLeft":
+        setListWidth((width) => clampListWidth(width - 2));
+        break;
+      case "ArrowRight":
+        setListWidth((width) => clampListWidth(width + 2));
+        break;
+      case "Home":
+        setListWidth(minListWidth);
+        break;
+      case "End":
+        setListWidth(maxListWidth);
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+  }
+
   return (
-    <main>
+    <main className="app">
       <header className="instance-bar">
         <h1>已选游戏实例</h1>
         <button type="button" onClick={chooseInstance} disabled={isChoosing}>
@@ -129,51 +180,76 @@ function App() {
       </header>
       <hr className="section-divider" />
 
-      <div className="save-workspace">
-        <section className="saves" aria-labelledby="saves-heading">
-          {error && <p role="alert">{error}</p>}
+      <div
+        className="save-workspace"
+        ref={workspaceRef}
+        style={{ "--save-list-width": `${listWidth}%` } as CSSProperties}
+        data-resizing={isResizing || undefined}
+      >
+        <section className="saves" id="save-list-panel" aria-labelledby="saves-heading">
           <h2 id="saves-heading">存档</h2>
-          {!instance ? (
-            <p>请先选择游戏实例。</p>
-          ) : instance.saves === undefined ? (
-            <p role="status">正在读取存档…</p>
-          ) : instance.saves === null ? (
-            <p role="alert">无法读取存档目录。</p>
-          ) : instance.saves.length === 0 ? (
-            <p>该实例没有存档。</p>
-          ) : (
-            <ul>
-              {instance.saves.map((save) => (
-                <li key={save}>
-                  <button
-                    type="button"
-                    aria-pressed={selectedSave?.folder === save}
-                    onClick={() => selectSave(instance.folder, save)}
-                  >
-                    {save}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
+          <div className="panel-scroll" key={instance?.folder}>
+            {error && <p role="alert">{error}</p>}
+            {!instance ? (
+              <p>请先选择游戏实例。</p>
+            ) : instance.saves === undefined ? (
+              <p role="status">正在读取存档…</p>
+            ) : instance.saves === null ? (
+              <p role="alert">无法读取存档目录。</p>
+            ) : instance.saves.length === 0 ? (
+              <p>该实例没有存档。</p>
+            ) : (
+              <ul>
+                {instance.saves.map((save) => (
+                  <li key={save}>
+                    <button
+                      type="button"
+                      aria-pressed={selectedSave?.folder === save}
+                      onClick={() => selectSave(instance.folder, save)}
+                    >
+                      {save}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         </section>
+
+        <div
+          className="panel-divider"
+          role="separator"
+          aria-label="调整存档列表宽度"
+          aria-orientation="vertical"
+          aria-controls="save-list-panel"
+          aria-valuemin={minListWidth}
+          aria-valuemax={maxListWidth}
+          aria-valuenow={Math.round(listWidth)}
+          tabIndex={0}
+          onPointerDown={startResize}
+          onPointerMove={resizeFromPointer}
+          onLostPointerCapture={() => setIsResizing(false)}
+          onKeyDown={resizeFromKeyboard}
+        />
 
         <section className="save-details" aria-labelledby="save-details-heading">
           <h2 id="save-details-heading">存档信息</h2>
-          {selectedSave ? (
-            <>
-              <p className="save-folder">{selectedSave.folder}</p>
-              {selectedSave.details === undefined ? (
-                <p role="status">正在读取存档信息…</p>
-              ) : selectedSave.details === null ? (
-                <p role="alert">无法读取该存档的 level.dat。</p>
-              ) : (
-                <SaveInfo details={selectedSave.details} />
-              )}
-            </>
-          ) : (
-            <p>选择一个存档查看信息。</p>
-          )}
+          <div className="panel-scroll" key={selectedSave?.folder} tabIndex={selectedSave ? 0 : undefined}>
+            {selectedSave ? (
+              <>
+                <p className="save-folder">{selectedSave.folder}</p>
+                {selectedSave.details === undefined ? (
+                  <p role="status">正在读取存档信息…</p>
+                ) : selectedSave.details === null ? (
+                  <p role="alert">无法读取该存档的 level.dat。</p>
+                ) : (
+                  <SaveInfo details={selectedSave.details} />
+                )}
+              </>
+            ) : (
+              <p>选择一个存档查看信息。</p>
+            )}
+          </div>
         </section>
       </div>
     </main>
