@@ -41,12 +41,18 @@ body {
   border-top: 1px solid var(--divider-color);
 }
 
-.saves {
-  max-width: 32rem;
-  padding: 1rem;
+.save-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
 }
 
-.saves h2 {
+.saves,
+.save-details {
+  padding: 1rem;
+  overflow-wrap: anywhere;
+}
+
+.save-workspace h2 {
   margin: 0 0 0.75rem;
   font-size: 1.125rem;
 }
@@ -59,13 +65,62 @@ body {
   border-radius: 0.5rem;
 }
 
-.saves li {
+.saves li button {
+  width: 100%;
   padding: 0.75rem;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.saves li button:hover {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+
+.saves li button[aria-pressed="true"] {
+  background: color-mix(in srgb, Highlight 16%, Canvas);
+  box-shadow: inset 3px 0 Highlight;
+}
+
+.saves li button:focus-visible {
+  outline-offset: -2px;
 }
 
 .saves li + li {
   border-top: 1px solid var(--divider-color);
+}
+
+.save-details {
+  border-inline-start: 1px solid var(--divider-color);
+}
+
+.save-folder {
+  font-weight: 600;
+}
+
+.save-fields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.625rem 1rem;
+}
+
+.save-fields dd {
+  margin: 0;
+}
+
+@media (max-width: 520px) {
+  .save-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .save-details {
+    border-inline-start: 0;
+    border-top: 1px solid var(--divider-color);
+  }
 }
 
 @media (max-width: 380px) {

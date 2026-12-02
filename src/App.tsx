@@ -8,8 +8,57 @@ type Instance = {
   saves?: string[] | null;
 };
 
+type SaveDetails = {
+  name: string | null;
+  version: string | null;
+  dataVersion: number | null;
+  gameMode: number | null;
+  hardcore: boolean;
+  lastPlayed: number | null;
+};
+
+type SelectedSave = {
+  folder: string;
+  details?: SaveDetails | null;
+};
+
+const gameModes = ["生存", "创造", "冒险", "旁观"];
+const dateTimeFormat = new Intl.DateTimeFormat("zh-CN", {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
+function formatLastPlayed(timestamp: number | null) {
+  if (timestamp === null || timestamp <= 0) {
+    return "未知";
+  }
+  const date = new Date(timestamp);
+  return Number.isNaN(date.getTime()) ? "未知" : dateTimeFormat.format(date);
+}
+
+function SaveInfo({ details }: { details: SaveDetails }) {
+  const version = details.version || (details.dataVersion === null
+    ? "未知"
+    : `数据版本 ${details.dataVersion}`);
+  const mode = details.gameMode === null ? "未知" : (gameModes[details.gameMode] ?? "未知");
+
+  return (
+    <dl className="save-fields">
+      <dt>世界名称</dt>
+      <dd>{details.name || "未知"}</dd>
+      <dt>游戏版本</dt>
+      <dd>{version}</dd>
+      <dt>默认游戏模式</dt>
+      <dd>{details.hardcore ? `${mode}（极限）` : mode}</dd>
+      <dt>上次游玩</dt>
+      <dd>{formatLastPlayed(details.lastPlayed)}</dd>
+    </dl>
+  );
+}
+
 function App() {
   const [instance, setInstance] = useState<Instance | null>(null);
+  const [selectedSave, setSelectedSave] = useState<SelectedSave | null>(null);
   const [isChoosing, setIsChoosing] = useState(false);
   const [error, setError] = useState("");
 
@@ -28,6 +77,7 @@ function App() {
       }
 
       setInstance({ folder: selected });
+      setSelectedSave(null);
       let saves: string[] | null = null;
       try {
         saves = await invoke<string[]>("list_saves", { instancePath: selected });
@@ -43,6 +93,24 @@ function App() {
     }
   }
 
+  function clearInstance() {
+    setInstance(null);
+    setSelectedSave(null);
+  }
+
+  async function selectSave(instancePath: string, folder: string) {
+    const selection: SelectedSave = { folder };
+    setSelectedSave(selection);
+
+    let details: SaveDetails | null = null;
+    try {
+      details = await invoke<SaveDetails>("read_save_details", { instancePath, saveFolder: folder });
+    } catch (error) {
+      console.error("Failed to read save details", error);
+    }
+    setSelectedSave((current) => current === selection ? { folder, details } : current);
+  }
+
   return (
     <main>
       <header className="instance-bar">
@@ -53,7 +121,7 @@ function App() {
         {instance && (
           <>
             <span className="instance-path" title={instance.folder}>{instance.folder}</span>
-            <button type="button" onClick={() => setInstance(null)}>
+            <button type="button" onClick={clearInstance}>
               取消选择
             </button>
           </>
@@ -61,23 +129,53 @@ function App() {
       </header>
       <hr className="section-divider" />
 
-      <section className="saves" aria-labelledby="saves-heading">
-        {error && <p role="alert">{error}</p>}
-        <h2 id="saves-heading">存档</h2>
-        {!instance ? (
-          <p>请先选择游戏实例。</p>
-        ) : instance.saves === undefined ? (
-          <p role="status">正在读取存档…</p>
-        ) : instance.saves === null ? (
-          <p role="alert">无法读取存档目录。</p>
-        ) : instance.saves.length === 0 ? (
-          <p>该实例没有存档。</p>
-        ) : (
-          <ul>
-            {instance.saves.map((save) => <li key={save}>{save}</li>)}
-          </ul>
-        )}
-      </section>
+      <div className="save-workspace">
+        <section className="saves" aria-labelledby="saves-heading">
+          {error && <p role="alert">{error}</p>}
+          <h2 id="saves-heading">存档</h2>
+          {!instance ? (
+            <p>请先选择游戏实例。</p>
+          ) : instance.saves === undefined ? (
+            <p role="status">正在读取存档…</p>
+          ) : instance.saves === null ? (
+            <p role="alert">无法读取存档目录。</p>
+          ) : instance.saves.length === 0 ? (
+            <p>该实例没有存档。</p>
+          ) : (
+            <ul>
+              {instance.saves.map((save) => (
+                <li key={save}>
+                  <button
+                    type="button"
+                    aria-pressed={selectedSave?.folder === save}
+                    onClick={() => selectSave(instance.folder, save)}
+                  >
+                    {save}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section className="save-details" aria-labelledby="save-details-heading">
+          <h2 id="save-details-heading">存档信息</h2>
+          {selectedSave ? (
+            <>
+              <p className="save-folder">{selectedSave.folder}</p>
+              {selectedSave.details === undefined ? (
+                <p role="status">正在读取存档信息…</p>
+              ) : selectedSave.details === null ? (
+                <p role="alert">无法读取该存档的 level.dat。</p>
+              ) : (
+                <SaveInfo details={selectedSave.details} />
+              )}
+            </>
+          ) : (
+            <p>选择一个存档查看信息。</p>
+          )}
+        </section>
+      </div>
     </main>
   );
 }

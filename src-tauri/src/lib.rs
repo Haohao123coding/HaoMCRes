@@ -10,6 +10,19 @@ async fn list_saves(instance_path: String) -> Result<Vec<String>, String> {
     .map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+async fn read_save_details(
+    instance_path: String,
+    save_folder: String,
+) -> Result<saves::SaveDetails, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        saves::read_save_details(std::path::Path::new(&instance_path), &save_folder)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
 fn greet(name: &str) -> String {
@@ -21,7 +34,11 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![greet, list_saves])
+        .invoke_handler(tauri::generate_handler![
+            greet,
+            list_saves,
+            read_save_details
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
