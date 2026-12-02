@@ -17,19 +17,27 @@ button {
   text-align: left;
 }
 
-.instances ul {
+.instances ul,
+.instance-folder {
   margin: 0;
-  padding: 0;
-  list-style: none;
   border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
   border-radius: 0.5rem;
 }
 
-.instances li {
+.instances ul {
+  padding: 0;
+  list-style: none;
+}
+
+.instance-folder {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
+}
+
+.instances li,
+.instance-folder {
   padding: 0.75rem;
 }
 
@@ -37,10 +45,11 @@ button {
   border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent);
 }
 
-.instances li span {
+.instances li,
+.instance-folder span {
   overflow-wrap: anywhere;
 }
 
-.instances li button {
+.instance-folder button {
   flex-shrink: 0;
 }
