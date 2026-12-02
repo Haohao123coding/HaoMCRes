@@ -32,7 +32,7 @@ jobs:
       - name: Verify and archive the executable
         run: |
           output=src-tauri/target/universal-apple-darwin/release
-          lipo -verify_arch arm64 x86_64 "$output/haomcres"
+          lipo "$output/haomcres" -verify_arch arm64 x86_64
           tar -czf HaoMCRes-macos-universal.tar.gz -C "$output" haomcres
 
       - uses: actions/upload-artifact@v7
