@@ -6,3 +6,35 @@
 main {
   text-align: center;
 }
+
+button {
+  font: inherit;
+}
+
+.instances {
+  max-width: 40rem;
+  margin: 1.5rem auto;
+  padding-inline: 1rem;
+  text-align: left;
+}
+
+.instances ul {
+  padding: 0;
+  list-style: none;
+}
+
+.instances li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-block: 0.5rem;
+}
+
+.instances li span {
+  overflow-wrap: anywhere;
+}
+
+.instances li button {
+  flex-shrink: 0;
+}
