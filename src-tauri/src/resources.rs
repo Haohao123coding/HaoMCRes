@@ -2,10 +2,12 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},
+    sync::Mutex,
 };
 
 const DISABLED_SUFFIX: &str = ".disabled";
 const SCHEMATIC_DIRECTORIES: &[&str] = &["schematics", "blueprints"];
+pub(crate) static SCHEMATIC_EDIT_LOCK: Mutex<()> = Mutex::new(());
 
 fn schematic_extension(name: &str) -> Option<&str> {
     let (_, extension) = name.rsplit_once('.')?;
@@ -85,6 +87,9 @@ pub fn rename_schematic(
     }
 
     let relative = Path::new(relative_path);
+    let _guard = SCHEMATIC_EDIT_LOCK
+        .lock()
+        .map_err(|error| io::Error::other(error.to_string()))?;
     let (source, metadata) = schematic_file(instance_path, relative)?;
     let source_name = source
         .file_name()

@@ -1,17 +1,45 @@
-use fastnbt::stream::{Parser, Value};
+use crate::nbt::tag_range;
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, Cursor, Read, Write},
-    ops::Range,
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     sync::Mutex,
 };
 
 const MAX_LEVEL_DATA_SIZE: u64 = 16 * 1024 * 1024;
-const LEVEL_NAME_TAG_HEADER: &[u8] = b"\x08\x00\x09LevelName";
-static RENAME_LOCK: Mutex<()> = Mutex::new(());
+// 26.1 Snapshot 6 moved difficulty into the difficulty_settings compound.
+const DIFFICULTY_SETTINGS_DATA_VERSION: i32 = 4774;
+static SAVE_EDIT_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Deserialize)]
+#[serde(tag = "field", content = "value", rename_all = "camelCase")]
+pub enum SaveEdit {
+    Name(String),
+    Difficulty(Difficulty),
+    AllowCommands(bool),
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Difficulty {
+    Peaceful = 0,
+    Easy = 1,
+    Normal = 2,
+    Hard = 3,
+}
+
+impl Difficulty {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Peaceful => "peaceful",
+            Self::Easy => "easy",
+            Self::Normal => "normal",
+            Self::Hard => "hard",
+        }
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -172,6 +200,10 @@ fn parse_level(bytes: &[u8]) -> io::Result<LevelFile> {
 pub fn read_save_details(instance_path: &Path, save_folder: &str) -> io::Result<SaveDetails> {
     let level_bytes = read_level_bytes(&level_path(instance_path, save_folder)?)?;
     let LevelFile { data } = parse_level(&level_bytes)?;
+    Ok(save_details(data))
+}
+
+fn save_details(data: LevelData) -> SaveDetails {
     let settings = data.difficulty_settings.unwrap_or_default();
     let difficulty = settings.difficulty.unwrap_or_else(|| {
         match data.difficulty {
@@ -183,7 +215,7 @@ pub fn read_save_details(instance_path: &Path, save_folder: &str) -> io::Result<
         .to_owned()
     });
     let spawn = data.spawn.unwrap_or_default();
-    Ok(SaveDetails {
+    SaveDetails {
         name: data.level_name,
         version: data.version.and_then(|version| version.name),
         data_version: data.data_version,
@@ -215,71 +247,86 @@ pub fn read_save_details(instance_path: &Path, save_folder: &str) -> io::Result<
         },
         time_ticks: data.time.unwrap_or_default().to_string(),
         last_played: data.last_played,
-    })
-}
-
-// Locate the original tag so rewriting its name preserves every other NBT byte.
-fn level_name_range(bytes: &[u8]) -> io::Result<Range<usize>> {
-    let mut parser = Parser::new(Cursor::new(bytes));
-    let (mut depth, mut in_data) = (0, false);
-    loop {
-        let start = parser.get_ref().position() as usize;
-        match parser
-            .next()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
-        {
-            Value::Compound(Some(name)) if depth == 1 && name == "Data" => {
-                in_data = true;
-                depth += 1;
-            }
-            Value::Compound(_) | Value::List(..) => depth += 1,
-            Value::CompoundEnd if in_data && depth == 2 => return Ok(start..start),
-            Value::CompoundEnd | Value::ListEnd => depth -= 1,
-            Value::String(Some(name), _) if in_data && depth == 2 && name == "LevelName" => {
-                return Ok(start..parser.get_ref().position() as usize);
-            }
-            _ => {}
-        }
     }
 }
 
-pub fn rename_world(instance_path: &Path, save_folder: &str, name: &str) -> io::Result<String> {
-    let name = name.trim();
-    if name.is_empty() || name.chars().any(char::is_control) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "请输入有效的世界名称。",
-        ));
-    }
-    let encoded = cesu8::to_java_cesu8(name);
+fn append_string_payload(tag: &mut Vec<u8>, value: &str) -> io::Result<()> {
+    let encoded = cesu8::to_java_cesu8(value);
     let length = u16::try_from(encoded.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "世界名称太长。"))?;
-    let _guard = RENAME_LOCK
+    tag.extend(length.to_be_bytes());
+    tag.extend_from_slice(&encoded);
+    Ok(())
+}
+
+pub fn edit_save(
+    instance_path: &Path,
+    save_folder: &str,
+    edit: SaveEdit,
+) -> io::Result<SaveDetails> {
+    let _guard = SAVE_EDIT_LOCK
         .lock()
         .map_err(|error| io::Error::other(error.to_string()))?;
     let path = level_path(instance_path, save_folder)?;
     let original = read_level_bytes(&path)?;
     let LevelFile { data } = parse_level(&original)?;
-    if data.level_name.as_deref() == Some(name) {
-        return Ok(name.to_owned());
-    }
+    let (range, replacement) = match edit {
+        SaveEdit::Name(name) => {
+            let name = name.trim();
+            if name.is_empty() || name.chars().any(char::is_control) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "请输入有效的世界名称。",
+                ));
+            }
+            let mut tag = b"\x08\x00\x09LevelName".to_vec();
+            append_string_payload(&mut tag, name)?;
+            (tag_range(&original, &["Data"], "LevelName")?, tag)
+        }
+        SaveEdit::Difficulty(difficulty) => {
+            if data.difficulty_settings.is_some() {
+                let mut tag = b"\x08\x00\x0adifficulty".to_vec();
+                append_string_payload(&mut tag, difficulty.name())?;
+                (
+                    tag_range(&original, &["Data", "difficulty_settings"], "difficulty")?,
+                    tag,
+                )
+            } else if data.data_version >= Some(DIFFICULTY_SETTINGS_DATA_VERSION) {
+                let mut tag = b"\x0a\x00\x13difficulty_settings\x08\x00\x0adifficulty".to_vec();
+                append_string_payload(&mut tag, difficulty.name())?;
+                tag.push(0);
+                (tag_range(&original, &["Data"], "difficulty_settings")?, tag)
+            } else {
+                let mut tag = b"\x01\x00\x0aDifficulty".to_vec();
+                tag.push(difficulty as u8);
+                (tag_range(&original, &["Data"], "Difficulty")?, tag)
+            }
+        }
+        SaveEdit::AllowCommands(enabled) => {
+            let mut tag = b"\x01\x00\x0dallowCommands".to_vec();
+            tag.push(u8::from(enabled));
+            (tag_range(&original, &["Data"], "allowCommands")?, tag)
+        }
+    };
 
-    let range = level_name_range(&original)?;
-    let updated_size =
-        original.len() - range.len() + LEVEL_NAME_TAG_HEADER.len() + 2 + encoded.len();
+    if original[range.clone()] == replacement {
+        return Ok(save_details(data));
+    }
+    let updated_size = original.len() - range.len() + replacement.len();
     if updated_size as u64 > MAX_LEVEL_DATA_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "level.dat is too large",
         ));
     }
+    let mut updated = Vec::with_capacity(updated_size);
+    updated.extend_from_slice(&original[..range.start]);
+    updated.extend_from_slice(&replacement);
+    updated.extend_from_slice(&original[range.end..]);
+    let details = save_details(parse_level(&updated)?.data);
     let mut temporary = tempfile::NamedTempFile::new_in(path.with_file_name(""))?;
     let mut writer = GzEncoder::new(temporary.as_file_mut(), Compression::default());
-    writer.write_all(&original[..range.start])?;
-    writer.write_all(LEVEL_NAME_TAG_HEADER)?;
-    writer.write_all(&length.to_be_bytes())?;
-    writer.write_all(&encoded)?;
-    writer.write_all(&original[range.end..])?;
+    writer.write_all(&updated)?;
     writer.finish()?;
     temporary
         .as_file()
@@ -292,7 +339,7 @@ pub fn rename_world(instance_path: &Path, save_folder: &str, name: &str) -> io::
         ));
     }
     temporary.persist(&path).map_err(|error| error.error)?;
-    Ok(name.to_owned())
+    Ok(details)
 }
 
 #[cfg(test)]
@@ -315,14 +362,17 @@ mod tests {
                 .unwrap();
             writer.finish().unwrap();
 
-            assert!(rename_world(instance.path(), "World", "  ").is_err());
-            assert!(rename_world(instance.path(), "../World", "New").is_err());
+            assert!(edit_save(instance.path(), "World", SaveEdit::Name("  ".into())).is_err());
+            assert!(edit_save(instance.path(), "../World", SaveEdit::Name("New".into())).is_err());
             assert_eq!(
-                rename_world(instance.path(), "World", " Test 🧱 ").unwrap(),
-                "Test 🧱"
+                edit_save(instance.path(), "World", SaveEdit::Name(" Test 🧱 ".into()))
+                    .unwrap()
+                    .name
+                    .as_deref(),
+                Some("Test 🧱")
             );
             let updated = read_level_bytes(&path).unwrap();
-            let range = level_name_range(&updated).unwrap();
+            let range = tag_range(&updated, &["Data"], "LevelName").unwrap();
             assert_eq!(&updated[..range.start], prefix);
             assert_eq!(&updated[range.end..], b"\x00\x00");
             let summaries = list_saves(instance.path()).unwrap();
@@ -334,6 +384,88 @@ mod tests {
                     .name
                     .as_deref(),
                 Some("Test 🧱")
+            );
+        }
+    }
+
+    #[test]
+    fn edits_settings_in_legacy_and_modern_saves() {
+        let start = b"\x0a\x00\x00\x0a\x00\x04Data\x03\x00\x08GameType\x00\x00\x00\x01";
+        let end = b"\x0a\x00\x03Mod\x01\x00\x0dallowCommands\x01\x00\x00\x00";
+        let legacy = b"\x01\x00\x0aDifficulty\x01";
+        let modern = b"\x0a\x00\x13difficulty_settings\x01\x00\x06locked\x01\x08\x00\x0adifficulty\x00\x04easy\x00";
+        let modern_missing = b"\x03\x00\x0bDataVersion\x00\x00\x13\x9f";
+        for (initial, parents, tag, expected, locked) in [
+            (
+                legacy.as_slice(),
+                &["Data"][..],
+                "Difficulty",
+                b"\x01\x00\x0aDifficulty\x03".as_slice(),
+                false,
+            ),
+            (
+                modern.as_slice(),
+                &["Data", "difficulty_settings"][..],
+                "difficulty",
+                b"\x08\x00\x0adifficulty\x00\x04hard".as_slice(),
+                true,
+            ),
+            (
+                modern_missing.as_slice(),
+                &["Data", "difficulty_settings"][..],
+                "difficulty",
+                b"\x08\x00\x0adifficulty\x00\x04hard".as_slice(),
+                false,
+            ),
+        ] {
+            let instance = tempfile::tempdir().unwrap();
+            let path = level_path(instance.path(), "World").unwrap();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut writer =
+                GzEncoder::new(fs::File::create(&path).unwrap(), Compression::default());
+            writer
+                .write_all(&[start.as_slice(), initial, end].concat())
+                .unwrap();
+            writer.finish().unwrap();
+
+            let edited = edit_save(
+                instance.path(),
+                "World",
+                SaveEdit::Difficulty(Difficulty::Hard),
+            )
+            .unwrap();
+            assert_eq!(edited.difficulty, "hard");
+            assert_eq!(edited.difficulty_locked, locked);
+            assert!(edited.allow_commands);
+            let updated = read_level_bytes(&path).unwrap();
+            assert_eq!(
+                &updated[tag_range(&updated, parents, tag).unwrap()],
+                expected
+            );
+            let mod_compound = &end[..end.len() - 2];
+            assert!(
+                updated
+                    .windows(mod_compound.len())
+                    .any(|bytes| bytes == mod_compound)
+            );
+
+            edit_save(instance.path(), "World", SaveEdit::AllowCommands(false)).unwrap();
+            let details = read_save_details(instance.path(), "World").unwrap();
+            assert_eq!(details.difficulty, "hard");
+            assert!(!details.allow_commands);
+            let after_commands = read_level_bytes(&path).unwrap();
+            let commands = tag_range(&after_commands, &["Data"], "allowCommands").unwrap();
+            assert_eq!(
+                &after_commands[commands.clone()],
+                b"\x01\x00\x0dallowCommands\x00"
+            );
+            assert_eq!(
+                [
+                    &after_commands[..commands.start],
+                    &after_commands[commands.end..]
+                ]
+                .concat(),
+                updated
             );
         }
     }

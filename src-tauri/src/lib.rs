@@ -1,4 +1,5 @@
 mod mods;
+mod nbt;
 mod resources;
 mod saves;
 mod schematics;
@@ -70,6 +71,24 @@ async fn read_schematic_details(
 }
 
 #[tauri::command]
+async fn set_schematic_author(
+    instance_path: String,
+    relative_path: String,
+    author: String,
+) -> Result<schematics::SchematicDetails, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        schematics::set_schematic_author(
+            std::path::Path::new(&instance_path),
+            std::path::Path::new(&relative_path),
+            &author,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn rename_schematic(
     instance_path: String,
     relative_path: String,
@@ -97,13 +116,13 @@ async fn read_save_details(
 }
 
 #[tauri::command]
-async fn rename_world(
+async fn edit_save(
     instance_path: String,
     save_folder: String,
-    name: String,
-) -> Result<String, String> {
+    edit: saves::SaveEdit,
+) -> Result<saves::SaveDetails, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        saves::rename_world(std::path::Path::new(&instance_path), &save_folder, &name)
+        saves::edit_save(std::path::Path::new(&instance_path), &save_folder, edit)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -128,9 +147,10 @@ pub fn run() {
             set_mod_disabled,
             read_mod_compatibility,
             rename_schematic,
+            set_schematic_author,
             read_schematic_details,
             read_save_details,
-            rename_world
+            edit_save
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -13,6 +13,7 @@ type ResourceFile = { name: string; relativePath: string; sizeBytes: number; dis
 type SaveSummary = { name: string; worldName: string | null };
 type Resource = (SaveSummary & { kind: "save" }) | (ResourceFile & { kind: "file" });
 type SchematicDetails = {
+  sizeBytes: number;
   modifiedAt: number | null;
   metadata: {
     name: string | null;
@@ -53,6 +54,11 @@ type SelectedResource = {
   item: Resource;
   details?: SaveDetails | null;
 };
+
+type SaveEdit =
+  | { field: "name"; value: string }
+  | { field: "difficulty"; value: string }
+  | { field: "allowCommands"; value: boolean };
 
 const gameModes = ["生存", "创造", "冒险", "旁观"];
 const difficultyNames = new Map([
@@ -104,65 +110,137 @@ function clampListWidth(width: number) {
   return Math.min(maxListWidth, Math.max(minListWidth, width));
 }
 
-function SaveInfo({ details }: { details: SaveDetails }) {
+function SaveInfo({ details, folder, onEdit }: {
+  details: SaveDetails;
+  folder: string;
+  onEdit: (edit: SaveEdit) => Promise<void>;
+}) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
   const version = details.version || (details.dataVersion === null
     ? "未知"
     : `数据版本 ${details.dataVersion}`);
   const mode = details.gameMode === null ? "未知" : (gameModes[details.gameMode] ?? "未知");
 
+  async function save(edit: SaveEdit) {
+    setSaving(true);
+    setError("");
+    try {
+      await onEdit(edit);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function changeSetting(edit: SaveEdit) {
+    void save(edit).catch((error) => setError(String(error)));
+  }
+
   return (
-    <dl className="save-fields">
-      <dt>世界名称</dt>
-      <dd>{details.name || "未知"}</dd>
-      <dt>游戏版本</dt>
-      <dd>{version}</dd>
-      <dt>数据版本</dt>
-      <dd>{details.dataVersion ?? -1}</dd>
-      <dt>默认游戏模式</dt>
-      <dd>{mode}</dd>
-      <dt>难度</dt>
-      <dd>{difficultyNames.get(details.difficulty) ?? details.difficulty}</dd>
-      <dt>极限模式</dt>
-      <dd>{details.hardcore ? "开启" : "关闭"}</dd>
-      <dt>难度锁定</dt>
-      <dd>{details.difficultyLocked ? "是" : "否"}</dd>
-      <dt>允许命令</dt>
-      <dd>{details.allowCommands ? "是" : "否"}</dd>
-      <dt>出生点维度</dt>
-      <dd>{details.spawn.dimension}</dd>
-      <dt>出生点坐标</dt>
-      <dd>{details.spawn.pos.join(", ")}</dd>
-      <dt>出生点俯仰角</dt>
-      <dd>{details.spawn.pitch}°</dd>
-      <dt>出生点偏航角</dt>
-      <dd>{details.spawn.yaw}°</dd>
-      <dt>游戏时间</dt>
-      <dd>{details.timeTicks} 刻</dd>
-      <dt>上次游玩</dt>
-      <dd>{formatTimestamp(details.lastPlayed)}</dd>
-    </dl>
+    <>
+      <dl className="save-fields">
+        <dt>世界名称</dt>
+        <dd>
+          <InlineTextEdit
+            value={details.name ?? folder}
+            displayValue={details.name || "未知"}
+            fieldLabel="世界名称"
+            buttonLabel="重命名"
+            actionLabel="重命名世界"
+            disabled={saving}
+            onSave={(value) => save({ field: "name", value })}
+          />
+        </dd>
+        <dt>游戏版本</dt>
+        <dd>{version}</dd>
+        <dt>数据版本</dt>
+        <dd>{details.dataVersion ?? -1}</dd>
+        <dt>默认游戏模式</dt>
+        <dd>{mode}</dd>
+        <dt>难度</dt>
+        <dd>
+          <div className="select-picker save-setting-picker">
+            <select
+              className="save-setting"
+              aria-label="难度"
+              value={details.difficulty}
+              disabled={saving}
+              onChange={(event) => changeSetting({ field: "difficulty", value: event.target.value })}
+            >
+              {!difficultyNames.has(details.difficulty) && (
+                <option value={details.difficulty} disabled>{details.difficulty}</option>
+              )}
+              {Array.from(difficultyNames, ([value, label]) => (
+                <option key={value} value={value}>{label}</option>
+              ))}
+            </select>
+          </div>
+        </dd>
+        <dt>极限模式</dt>
+        <dd>{details.hardcore ? "开启" : "关闭"}</dd>
+        <dt>难度锁定</dt>
+        <dd>{details.difficultyLocked ? "是" : "否"}</dd>
+        <dt>允许命令</dt>
+        <dd>
+          <div className="select-picker save-setting-picker">
+            <select
+              className="save-setting"
+              aria-label="允许命令"
+              value={String(details.allowCommands)}
+              disabled={saving}
+              onChange={(event) => changeSetting({ field: "allowCommands", value: event.target.value === "true" })}
+            >
+              <option value="true">是</option>
+              <option value="false">否</option>
+            </select>
+          </div>
+        </dd>
+        <dt>出生点维度</dt>
+        <dd>{details.spawn.dimension}</dd>
+        <dt>出生点坐标</dt>
+        <dd>{details.spawn.pos.join(", ")}</dd>
+        <dt>出生点俯仰角</dt>
+        <dd>{details.spawn.pitch}°</dd>
+        <dt>出生点偏航角</dt>
+        <dd>{details.spawn.yaw}°</dd>
+        <dt>游戏时间</dt>
+        <dd>{details.timeTicks} 刻</dd>
+        <dt>上次游玩</dt>
+        <dd>{formatTimestamp(details.lastPlayed)}</dd>
+      </dl>
+      {saving && <p role="status">正在保存存档设置…</p>}
+      {error && <p role="alert">保存失败。{error}</p>}
+      <p className="save-edit-hint">修改前请先退出游戏中的这个世界。</p>
+    </>
   );
 }
 
-function RenameForm({ name, label, ext, hint, onRename }: {
-  name: string;
-  label: string;
-  ext: string;
-  hint: string;
-  onRename: (name: string) => Promise<void>;
+function InlineTextEdit({
+  value, displayValue, fieldLabel, buttonLabel, actionLabel, suffix, disabled = false, allowEmpty = false, onSave,
+}: {
+  value: string;
+  displayValue: string;
+  fieldLabel: string;
+  buttonLabel: string;
+  actionLabel: string;
+  suffix?: string;
+  disabled?: boolean;
+  allowEmpty?: boolean;
+  onSave: (value: string) => Promise<void>;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const canSave = !disabled && !saving && (allowEmpty || Boolean(draft.trim()));
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving || !draft.trim()) return;
+    if (!canSave) return;
     setSaving(true);
     setError("");
     try {
-      await onRename(draft);
+      await onSave(draft);
       setEditing(false);
     } catch (error) {
       setError(String(error));
@@ -172,29 +250,35 @@ function RenameForm({ name, label, ext, hint, onRename }: {
   }
 
   if (!editing) {
-    return <button type="button" onClick={() => {
-      setDraft(name);
-      setError("");
-      setEditing(true);
-    }}>重命名{label}</button>;
+    return (
+      <span className="save-name">
+        <span>{displayValue}</span>
+        <button type="button" aria-label={actionLabel} disabled={disabled} onClick={() => {
+          setDraft(value);
+          setError("");
+          setEditing(true);
+        }}>{buttonLabel}</button>
+      </span>
+    );
   }
 
   return (
-    <div className="rename-world-box">
-      <form className="rename-world" onSubmit={submit}>
-        <label>
-          新的{label}名称
-          <span className="rename-world-name">
-            <input value={draft} onChange={(event) => setDraft(event.target.value)} disabled={saving} required autoFocus />
-            {ext && <span className="rename-world-ext">{ext}</span>}
-          </span>
-        </label>
-        {hint && <p className="rename-world-hint">{hint}</p>}
-        {error && <p role="alert">{error}</p>}
-        <button type="submit" disabled={saving || !draft.trim()}>{saving ? "正在保存…" : "保存名称"}</button>
+    <>
+      <form className="save-name save-name-edit" onSubmit={submit}>
+        <input
+          aria-label={fieldLabel}
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          disabled={saving}
+          required={!allowEmpty}
+          autoFocus
+        />
+        {suffix && <span className="save-name-suffix">{suffix}</span>}
+        <button type="submit" disabled={!canSave}>{saving ? "保存中…" : "保存"}</button>
         <button type="button" disabled={saving} onClick={() => setEditing(false)}>取消</button>
       </form>
-    </div>
+      {error && <p role="alert">{error}</p>}
+    </>
   );
 }
 
@@ -224,8 +308,13 @@ function ModToggle({ disabled, onToggle }: { disabled: boolean; onToggle: () => 
   );
 }
 
-function SchematicInfo({ instancePath, item }: { instancePath: string; item: ResourceFile }) {
+function SchematicInfo({ instancePath, item, onRename }: {
+  instancePath: string;
+  item: ResourceFile;
+  onRename: (name: string) => Promise<void>;
+}) {
   const [details, setDetails] = useState<SchematicDetails | null>();
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -240,14 +329,45 @@ function SchematicInfo({ instancePath, item }: { instancePath: string; item: Res
     return () => { active = false; };
   }, [instancePath, item.relativePath]);
 
+  async function save(change: () => Promise<void>) {
+    setSaving(true);
+    try {
+      await change();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function saveAuthor(author: string) {
+    const updated = await invoke<SchematicDetails>("set_schematic_author", {
+      instancePath,
+      relativePath: item.relativePath,
+      author,
+    });
+    setDetails(updated);
+  }
+
+  const extensionStart = item.name.lastIndexOf(".");
+  const extension = item.name.slice(extensionStart);
   const metadata = details?.metadata;
   const fields = [
     ["相对路径", item.relativePath],
-    ["文件大小", `${sizeFormat.format(item.sizeBytes)} 字节`],
-    ["文件格式", item.name.slice(item.name.lastIndexOf(".")).toLowerCase()],
+    ["文件大小", `${sizeFormat.format(details?.sizeBytes ?? item.sizeBytes)} 字节`],
+    ["文件格式", extension.toLowerCase()],
     ["修改时间", details?.modifiedAt == null ? null : formatTimestamp(details.modifiedAt)],
     ["投影名称", metadata?.name],
-    ["作者", metadata?.author],
+    ["作者", metadata && (
+      <InlineTextEdit
+        value={metadata.author ?? ""}
+        displayValue={metadata.author || "未填写"}
+        fieldLabel="投影作者"
+        buttonLabel="修改"
+        actionLabel="修改投影作者"
+        disabled={saving}
+        allowEmpty
+        onSave={(author) => save(() => saveAuthor(author))}
+      />
+    )],
     ["描述", metadata?.description],
     ["尺寸（X × Y × Z）", metadata?.dimensions?.join(" × ")],
     ["方块数", metadata?.totalBlocks == null ? null : sizeFormat.format(metadata.totalBlocks)],
@@ -258,6 +378,18 @@ function SchematicInfo({ instancePath, item }: { instancePath: string; item: Res
 
   return (
     <>
+      <div className="save-folder">
+        <InlineTextEdit
+          value={item.name.slice(0, extensionStart)}
+          displayValue={item.name}
+          fieldLabel="投影文件名"
+          buttonLabel="重命名"
+          actionLabel="重命名投影"
+          suffix={extension}
+          disabled={saving}
+          onSave={(name) => save(() => onRename(name))}
+        />
+      </div>
       <dl className="save-fields">
         {fields.filter(([, value]) => value != null && value !== "").map(([label, value]) => (
           <Fragment key={label}>
@@ -315,38 +447,27 @@ function ModCompatibilityInfo({ instancePath, name }: { instancePath: string; na
   );
 }
 
-function ResourceInfo({ selection, instancePath, onRename, onRenameSchematic, onToggleMod }: {
+function ResourceInfo({ selection, instancePath, onEditSave, onRenameSchematic, onToggleMod }: {
   selection: SelectedResource;
   instancePath: string;
-  onRename: (name: string) => Promise<void>;
+  onEditSave: (edit: SaveEdit) => Promise<void>;
   onRenameSchematic?: (name: string) => Promise<void>;
   onToggleMod?: () => Promise<void>;
 }) {
   const { item, details } = selection;
   if (item.kind === "file") {
-    const extensionStart = item.name.lastIndexOf(".");
+    if (onRenameSchematic) {
+      return <SchematicInfo instancePath={instancePath} item={item} onRename={onRenameSchematic} />;
+    }
     return (
       <>
         {onToggleMod && <ModToggle disabled={item.disabled} onToggle={onToggleMod} />}
-        {onRenameSchematic && (
-          <RenameForm
-            name={item.name.slice(0, extensionStart)}
-            label="投影"
-            ext={item.name.slice(extensionStart)}
-            hint=""
-            onRename={onRenameSchematic}
-          />
-        )}
-        {onRenameSchematic ? (
-          <SchematicInfo instancePath={instancePath} item={item} />
-        ) : (
-          <dl className="save-fields">
-            <dt>相对路径</dt>
-            <dd>{item.relativePath}</dd>
-            <dt>文件大小</dt>
-            <dd>{sizeFormat.format(item.sizeBytes)} 字节</dd>
-          </dl>
-        )}
+        <dl className="save-fields">
+          <dt>相对路径</dt>
+          <dd>{item.relativePath}</dd>
+          <dt>文件大小</dt>
+          <dd>{sizeFormat.format(item.sizeBytes)} 字节</dd>
+        </dl>
         {onToggleMod && <ModCompatibilityInfo instancePath={instancePath} name={item.name} />}
       </>
     );
@@ -357,12 +478,7 @@ function ResourceInfo({ selection, instancePath, onRename, onRenameSchematic, on
   if (details === null) {
     return <p role="alert">无法读取该存档的 level.dat。</p>;
   }
-  return (
-    <>
-      <RenameForm name={details.name ?? item.name} label="世界" ext="" hint="请先退出游戏中的这个世界。" onRename={onRename} />
-      <SaveInfo details={details} />
-    </>
-  );
+  return <SaveInfo details={details} folder={item.name} onEdit={onEditSave} />;
 }
 
 function App() {
@@ -448,19 +564,19 @@ function App() {
     setSelection((current) => current === nextSelection ? { item, details } : current);
   }
 
-  async function renameWorld(name: string) {
+  async function editSave(edit: SaveEdit) {
     if (!instance || selection?.item.kind !== "save") return;
     const item = selection.item;
-    const renamed = await invoke<string>("rename_world", {
+    const details = await invoke<SaveDetails>("edit_save", {
       instancePath: instance.folder,
       saveFolder: item.name,
-      name,
+      edit,
     });
-    const updatedItem = { ...item, worldName: renamed };
-    setResources((current) => current?.map((resource) => resource === item ? updatedItem : resource) ?? current);
-    setSelection((current) => current?.item === item && current.details
-      ? { item: updatedItem, details: { ...current.details, name: renamed } }
-      : current);
+    const updatedItem = details.name === item.worldName ? item : { ...item, worldName: details.name };
+    if (updatedItem !== item) {
+      setResources((current) => current?.map((resource) => resource === item ? updatedItem : resource) ?? current);
+    }
+    setSelection((current) => current?.item === item ? { item: updatedItem, details } : current);
   }
 
   function updateResourceFile(item: Resource, updated: ResourceFile) {
@@ -559,7 +675,7 @@ function App() {
         data-resizing={isResizing || undefined}
       >
         <section className="saves" id="save-list-panel" aria-label="资源列表">
-          <div className="resource-picker">
+          <div className="select-picker resource-picker">
             <select
               className="resource-category"
               aria-label="资源类型"
@@ -631,11 +747,11 @@ function App() {
           <div className="panel-scroll" key={selection ? resourceKey(selection.item) : undefined} tabIndex={selection ? 0 : undefined}>
             {selection ? (
               <>
-                <p className="save-folder">{selection.item.name}</p>
+                {category !== "schematics" && <p className="save-folder">{selection.item.name}</p>}
                 <ResourceInfo
                   selection={selection}
                   instancePath={instance?.folder ?? ""}
-                  onRename={renameWorld}
+                  onEditSave={editSave}
                   onRenameSchematic={category === "schematics" ? renameSchematic : undefined}
                   onToggleMod={category === "mods" ? toggleMod : undefined}
                 />
