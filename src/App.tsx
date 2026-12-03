@@ -9,7 +9,7 @@ type Instance = {
 
 const resourceLabels = { saves: "存档", mods: "模组", blueprints: "蓝图" };
 type ResourceCategory = keyof typeof resourceLabels;
-type ResourceFile = { name: string; relativePath: string; sizeBytes: number };
+type ResourceFile = { name: string; relativePath: string; sizeBytes: number; disabled: boolean };
 type SaveSummary = { name: string; worldName: string | null };
 type Resource = (SaveSummary & { kind: "save" }) | (ResourceFile & { kind: "file" });
 
@@ -56,6 +56,12 @@ function resourceKey(resource: Resource) {
   return resource.kind === "save" ? resource.name : resource.relativePath;
 }
 
+function compareMods(left: Resource, right: Resource) {
+  const leftDisabled = left.kind === "file" && left.disabled;
+  const rightDisabled = right.kind === "file" && right.disabled;
+  return Number(leftDisabled) - Number(rightDisabled) || left.name.localeCompare(right.name);
+}
+
 async function readResources(instancePath: string, category: ResourceCategory): Promise<Resource[]> {
   if (category === "saves") {
     const saves = await invoke<SaveSummary[]>("list_saves", { instancePath });
@@ -63,7 +69,8 @@ async function readResources(instancePath: string, category: ResourceCategory): 
   }
 
   const files = await invoke<ResourceFile[]>("list_resource_files", { instancePath, kind: category });
-  return files.map((file) => ({ ...file, kind: "file" }));
+  const items = files.map((file): Resource => ({ ...file, kind: "file" }));
+  return category === "mods" ? items.sort(compareMods) : items;
 }
 
 function formatLastPlayed(timestamp: number | null) {
@@ -148,32 +155,64 @@ function RenameWorld({ name, onRename }: { name: string; onRename: (name: string
   }
 
   return (
-    <form className="rename-world" onSubmit={submit}>
-      <label>
-        新的世界名称
-        <input value={draft} onChange={(event) => setDraft(event.target.value)} disabled={saving} required autoFocus />
-      </label>
-      <p>请先退出游戏中的这个世界。</p>
-      {error && <p role="alert">{error}</p>}
-      <button type="submit" disabled={saving || !draft.trim()}>{saving ? "正在保存…" : "保存名称"}</button>
-      <button type="button" disabled={saving} onClick={() => setEditing(false)}>取消</button>
-    </form>
+    <div className="rename-world-box">
+      <form className="rename-world" onSubmit={submit}>
+        <label>
+          新的世界名称
+          <input value={draft} onChange={(event) => setDraft(event.target.value)} disabled={saving} required autoFocus />
+        </label>
+        <p>请先退出游戏中的这个世界。</p>
+        {error && <p role="alert">{error}</p>}
+        <button type="submit" disabled={saving || !draft.trim()}>{saving ? "正在保存…" : "保存名称"}</button>
+        <button type="button" disabled={saving} onClick={() => setEditing(false)}>取消</button>
+      </form>
+    </div>
   );
 }
 
-function ResourceInfo({ selection, onRename }: {
+function ModToggle({ disabled, onToggle }: { disabled: boolean; onToggle: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function toggle() {
+    setBusy(true);
+    setError("");
+    try {
+      await onToggle();
+    } catch (error) {
+      setError(String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <button type="button" onClick={toggle} disabled={busy}>
+        {busy ? "正在切换…" : disabled ? "启用模组" : "禁用模组"}
+      </button>
+      {error && <p role="alert">{error}</p>}
+    </>
+  );
+}
+
+function ResourceInfo({ selection, onRename, onToggleMod }: {
   selection: SelectedResource;
   onRename: (name: string) => Promise<void>;
+  onToggleMod?: () => Promise<void>;
 }) {
   const { item, details } = selection;
   if (item.kind === "file") {
     return (
-      <dl className="save-fields">
-        <dt>相对路径</dt>
-        <dd>{item.relativePath}</dd>
-        <dt>文件大小</dt>
-        <dd>{sizeFormat.format(item.sizeBytes)} 字节</dd>
-      </dl>
+      <>
+        {onToggleMod && <ModToggle disabled={item.disabled} onToggle={onToggleMod} />}
+        <dl className="save-fields">
+          <dt>相对路径</dt>
+          <dd>{item.relativePath}</dd>
+          <dt>文件大小</dt>
+          <dd>{sizeFormat.format(item.sizeBytes)} 字节</dd>
+        </dl>
+      </>
     );
   }
   if (details === undefined) {
@@ -288,6 +327,21 @@ function App() {
       : current);
   }
 
+  async function toggleMod() {
+    if (!instance || category !== "mods" || selection?.item.kind !== "file") return;
+    const item = selection.item;
+    const updated = await invoke<ResourceFile>("set_mod_disabled", {
+      instancePath: instance.folder,
+      name: item.name,
+      disabled: !item.disabled,
+    });
+    const updatedItem: Resource = { ...updated, kind: "file" };
+    setResources((current) => current?.includes(item)
+      ? current.map((resource) => resource === item ? updatedItem : resource).sort(compareMods)
+      : current);
+    setSelection((current) => current?.item === item ? { item: updatedItem } : current);
+  }
+
   function startResize(event: PointerEvent<HTMLDivElement>) {
     if (!event.isPrimary || event.button !== 0) {
       return;
@@ -386,12 +440,16 @@ function App() {
                     <button
                       type="button"
                       aria-pressed={selection?.item === item}
+                      className={item.kind === "file" && item.disabled ? "mod-disabled" : undefined}
                       title={item.kind === "file" ? item.relativePath : undefined}
                       onClick={() => selectResource(instance.folder, item)}
                     >
                       {item.name}
                       {item.kind === "save" && item.worldName && (
                         <span className="world-name">{item.worldName}</span>
+                      )}
+                      {item.kind === "file" && item.disabled && (
+                        <span className="mod-status">已禁用</span>
                       )}
                     </button>
                   </li>
@@ -423,7 +481,7 @@ function App() {
             {selection ? (
               <>
                 <p className="save-folder">{selection.item.name}</p>
-                <ResourceInfo selection={selection} onRename={renameWorld} />
+                <ResourceInfo selection={selection} onRename={renameWorld} onToggleMod={category === "mods" ? toggleMod : undefined} />
               </>
             ) : (
               <p>选择一个{resourceLabel}查看信息。</p>

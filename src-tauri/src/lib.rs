@@ -25,6 +25,20 @@ async fn list_resource_files(
 }
 
 #[tauri::command]
+async fn set_mod_disabled(
+    instance_path: String,
+    name: String,
+    disabled: bool,
+) -> Result<resources::ResourceFile, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        resources::set_mod_disabled(std::path::Path::new(&instance_path), &name, disabled)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn read_save_details(
     instance_path: String,
     save_folder: String,
@@ -66,6 +80,7 @@ pub fn run() {
             greet,
             list_saves,
             list_resource_files,
+            set_mod_disabled,
             read_save_details,
             rename_world
         ])
