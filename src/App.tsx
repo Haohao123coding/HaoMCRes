@@ -1,17 +1,34 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
+import { Fragment, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import "./App.css";
 
 type Instance = {
   folder: string;
 };
 
-const resourceLabels = { saves: "存档", mods: "模组", blueprints: "蓝图" };
+const resourceLabels = { saves: "存档", mods: "模组", schematics: "投影" };
 type ResourceCategory = keyof typeof resourceLabels;
 type ResourceFile = { name: string; relativePath: string; sizeBytes: number; disabled: boolean };
 type SaveSummary = { name: string; worldName: string | null };
 type Resource = (SaveSummary & { kind: "save" }) | (ResourceFile & { kind: "file" });
+type SchematicDetails = {
+  modifiedAt: number | null;
+  metadata: {
+    name: string | null;
+    author: string | null;
+    description: string | null;
+    dimensions: [number, number, number] | null;
+    totalBlocks: number | null;
+    regionCount: number | null;
+    dataVersion: number | null;
+    formatVersion: number | null;
+  } | null;
+};
+type ModCompatibility = {
+  loaders: { loader: string; minecraft: string[] }[];
+  incomplete: boolean;
+};
 
 type SaveDetails = {
   name: string | null;
@@ -56,10 +73,12 @@ function resourceKey(resource: Resource) {
   return resource.kind === "save" ? resource.name : resource.relativePath;
 }
 
-function compareMods(left: Resource, right: Resource) {
+function compareResourceFiles(left: Resource, right: Resource) {
   const leftDisabled = left.kind === "file" && left.disabled;
   const rightDisabled = right.kind === "file" && right.disabled;
-  return Number(leftDisabled) - Number(rightDisabled) || left.name.localeCompare(right.name);
+  return Number(leftDisabled) - Number(rightDisabled)
+    || left.name.localeCompare(right.name)
+    || resourceKey(left).localeCompare(resourceKey(right));
 }
 
 async function readResources(instancePath: string, category: ResourceCategory): Promise<Resource[]> {
@@ -70,10 +89,10 @@ async function readResources(instancePath: string, category: ResourceCategory): 
 
   const files = await invoke<ResourceFile[]>("list_resource_files", { instancePath, kind: category });
   const items = files.map((file): Resource => ({ ...file, kind: "file" }));
-  return category === "mods" ? items.sort(compareMods) : items;
+  return items.sort(compareResourceFiles);
 }
 
-function formatLastPlayed(timestamp: number | null) {
+function formatTimestamp(timestamp: number | null) {
   if (timestamp === null || timestamp <= 0) {
     return "未知";
   }
@@ -120,12 +139,18 @@ function SaveInfo({ details }: { details: SaveDetails }) {
       <dt>游戏时间</dt>
       <dd>{details.timeTicks} 刻</dd>
       <dt>上次游玩</dt>
-      <dd>{formatLastPlayed(details.lastPlayed)}</dd>
+      <dd>{formatTimestamp(details.lastPlayed)}</dd>
     </dl>
   );
 }
 
-function RenameWorld({ name, onRename }: { name: string; onRename: (name: string) => Promise<void> }) {
+function RenameForm({ name, label, ext, hint, onRename }: {
+  name: string;
+  label: string;
+  ext: string;
+  hint: string;
+  onRename: (name: string) => Promise<void>;
+}) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
@@ -151,17 +176,20 @@ function RenameWorld({ name, onRename }: { name: string; onRename: (name: string
       setDraft(name);
       setError("");
       setEditing(true);
-    }}>重命名世界</button>;
+    }}>重命名{label}</button>;
   }
 
   return (
     <div className="rename-world-box">
       <form className="rename-world" onSubmit={submit}>
         <label>
-          新的世界名称
-          <input value={draft} onChange={(event) => setDraft(event.target.value)} disabled={saving} required autoFocus />
+          新的{label}名称
+          <span className="rename-world-name">
+            <input value={draft} onChange={(event) => setDraft(event.target.value)} disabled={saving} required autoFocus />
+            {ext && <span className="rename-world-ext">{ext}</span>}
+          </span>
         </label>
-        <p>请先退出游戏中的这个世界。</p>
+        {hint && <p className="rename-world-hint">{hint}</p>}
         {error && <p role="alert">{error}</p>}
         <button type="submit" disabled={saving || !draft.trim()}>{saving ? "正在保存…" : "保存名称"}</button>
         <button type="button" disabled={saving} onClick={() => setEditing(false)}>取消</button>
@@ -196,22 +224,130 @@ function ModToggle({ disabled, onToggle }: { disabled: boolean; onToggle: () => 
   );
 }
 
-function ResourceInfo({ selection, onRename, onToggleMod }: {
+function SchematicInfo({ instancePath, item }: { instancePath: string; item: ResourceFile }) {
+  const [details, setDetails] = useState<SchematicDetails | null>();
+
+  useEffect(() => {
+    let active = true;
+    invoke<SchematicDetails>("read_schematic_details", { instancePath, relativePath: item.relativePath })
+      .then((result) => { if (active) setDetails(result); })
+      .catch((error) => {
+        if (active) {
+          console.error("Failed to read schematic details", error);
+          setDetails(null);
+        }
+      });
+    return () => { active = false; };
+  }, [instancePath, item.relativePath]);
+
+  const metadata = details?.metadata;
+  const fields = [
+    ["相对路径", item.relativePath],
+    ["文件大小", `${sizeFormat.format(item.sizeBytes)} 字节`],
+    ["文件格式", item.name.slice(item.name.lastIndexOf(".")).toLowerCase()],
+    ["修改时间", details?.modifiedAt == null ? null : formatTimestamp(details.modifiedAt)],
+    ["投影名称", metadata?.name],
+    ["作者", metadata?.author],
+    ["描述", metadata?.description],
+    ["尺寸（X × Y × Z）", metadata?.dimensions?.join(" × ")],
+    ["方块数", metadata?.totalBlocks == null ? null : sizeFormat.format(metadata.totalBlocks)],
+    ["区域数", metadata?.regionCount],
+    ["游戏数据版本", metadata?.dataVersion],
+    ["投影格式版本", metadata?.formatVersion],
+  ] as const;
+
+  return (
+    <>
+      <dl className="save-fields">
+        {fields.filter(([, value]) => value != null && value !== "").map(([label, value]) => (
+          <Fragment key={label}>
+            <dt>{label}</dt>
+            <dd>{value}</dd>
+          </Fragment>
+        ))}
+      </dl>
+      {details === undefined ? <p role="status">正在读取投影信息…</p> : null}
+      {details === null ? <p role="alert">无法读取投影详情。</p> : null}
+    </>
+  );
+}
+
+function ModCompatibilityInfo({ instancePath, name }: { instancePath: string; name: string }) {
+  const [compatibility, setCompatibility] = useState<ModCompatibility | null>();
+
+  useEffect(() => {
+    let active = true;
+    invoke<ModCompatibility>("read_mod_compatibility", { instancePath, name })
+      .then((result) => { if (active) setCompatibility(result); })
+      .catch((error) => {
+        if (active) {
+          console.error("Failed to read mod compatibility", error);
+          setCompatibility(null);
+        }
+      });
+    return () => { active = false; };
+  }, [instancePath, name]);
+
+  if (compatibility === undefined) return <p role="status">正在读取模组兼容信息…</p>;
+  if (compatibility === null) return <p role="alert">无法读取模组兼容信息。</p>;
+
+  return (
+    <>
+      <dl className="save-fields">
+        {compatibility.loaders.length === 0 ? (
+          <>
+            <dt>加载器</dt>
+            <dd>未识别</dd>
+            <dt>Minecraft 版本</dt>
+            <dd>未声明</dd>
+          </>
+        ) : compatibility.loaders.map(({ loader, minecraft }) => (
+          <Fragment key={loader}>
+            <dt>加载器</dt>
+            <dd>{loader}</dd>
+            <dt>Minecraft 版本</dt>
+            <dd>{minecraft.length ? minecraft.join("；") : "未声明"}</dd>
+          </Fragment>
+        ))}
+      </dl>
+      {compatibility.incomplete && <p role="alert">部分模组元数据无法读取。</p>}
+    </>
+  );
+}
+
+function ResourceInfo({ selection, instancePath, onRename, onRenameSchematic, onToggleMod }: {
   selection: SelectedResource;
+  instancePath: string;
   onRename: (name: string) => Promise<void>;
+  onRenameSchematic?: (name: string) => Promise<void>;
   onToggleMod?: () => Promise<void>;
 }) {
   const { item, details } = selection;
   if (item.kind === "file") {
+    const extensionStart = item.name.lastIndexOf(".");
     return (
       <>
         {onToggleMod && <ModToggle disabled={item.disabled} onToggle={onToggleMod} />}
-        <dl className="save-fields">
-          <dt>相对路径</dt>
-          <dd>{item.relativePath}</dd>
-          <dt>文件大小</dt>
-          <dd>{sizeFormat.format(item.sizeBytes)} 字节</dd>
-        </dl>
+        {onRenameSchematic && (
+          <RenameForm
+            name={item.name.slice(0, extensionStart)}
+            label="投影"
+            ext={item.name.slice(extensionStart)}
+            hint=""
+            onRename={onRenameSchematic}
+          />
+        )}
+        {onRenameSchematic ? (
+          <SchematicInfo instancePath={instancePath} item={item} />
+        ) : (
+          <dl className="save-fields">
+            <dt>相对路径</dt>
+            <dd>{item.relativePath}</dd>
+            <dt>文件大小</dt>
+            <dd>{sizeFormat.format(item.sizeBytes)} 字节</dd>
+          </dl>
+        )}
+        {onToggleMod && <ModCompatibilityInfo instancePath={instancePath} name={item.name} />}
       </>
     );
   }
@@ -223,7 +359,7 @@ function ResourceInfo({ selection, onRename, onToggleMod }: {
   }
   return (
     <>
-      <RenameWorld name={details.name ?? item.name} onRename={onRename} />
+      <RenameForm name={details.name ?? item.name} label="世界" ext="" hint="请先退出游戏中的这个世界。" onRename={onRename} />
       <SaveInfo details={details} />
     </>
   );
@@ -327,6 +463,25 @@ function App() {
       : current);
   }
 
+  function updateResourceFile(item: Resource, updated: ResourceFile) {
+    const updatedItem: Resource = { ...updated, kind: "file" };
+    setResources((current) => current?.includes(item)
+      ? current.map((resource) => resource === item ? updatedItem : resource).sort(compareResourceFiles)
+      : current);
+    setSelection((current) => current?.item === item ? { item: updatedItem } : current);
+  }
+
+  async function renameSchematic(name: string) {
+    if (!instance || category !== "schematics" || selection?.item.kind !== "file") return;
+    const item = selection.item;
+    const updated = await invoke<ResourceFile>("rename_schematic", {
+      instancePath: instance.folder,
+      relativePath: item.relativePath,
+      name,
+    });
+    updateResourceFile(item, updated);
+  }
+
   async function toggleMod() {
     if (!instance || category !== "mods" || selection?.item.kind !== "file") return;
     const item = selection.item;
@@ -335,11 +490,7 @@ function App() {
       name: item.name,
       disabled: !item.disabled,
     });
-    const updatedItem: Resource = { ...updated, kind: "file" };
-    setResources((current) => current?.includes(item)
-      ? current.map((resource) => resource === item ? updatedItem : resource).sort(compareMods)
-      : current);
-    setSelection((current) => current?.item === item ? { item: updatedItem } : current);
+    updateResourceFile(item, updated);
   }
 
   function startResize(event: PointerEvent<HTMLDivElement>) {
@@ -481,7 +632,13 @@ function App() {
             {selection ? (
               <>
                 <p className="save-folder">{selection.item.name}</p>
-                <ResourceInfo selection={selection} onRename={renameWorld} onToggleMod={category === "mods" ? toggleMod : undefined} />
+                <ResourceInfo
+                  selection={selection}
+                  instancePath={instance?.folder ?? ""}
+                  onRename={renameWorld}
+                  onRenameSchematic={category === "schematics" ? renameSchematic : undefined}
+                  onToggleMod={category === "mods" ? toggleMod : undefined}
+                />
               </>
             ) : (
               <p>选择一个{resourceLabel}查看信息。</p>

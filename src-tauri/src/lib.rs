@@ -1,5 +1,7 @@
+mod mods;
 mod resources;
 mod saves;
+mod schematics;
 
 #[tauri::command]
 async fn list_saves(instance_path: String) -> Result<Vec<saves::SaveSummary>, String> {
@@ -25,6 +27,19 @@ async fn list_resource_files(
 }
 
 #[tauri::command]
+async fn read_mod_compatibility(
+    instance_path: String,
+    name: String,
+) -> Result<mods::ModCompatibility, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::read_mod_compatibility(std::path::Path::new(&instance_path), &name)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn set_mod_disabled(
     instance_path: String,
     name: String,
@@ -32,6 +47,36 @@ async fn set_mod_disabled(
 ) -> Result<resources::ResourceFile, String> {
     tauri::async_runtime::spawn_blocking(move || {
         resources::set_mod_disabled(std::path::Path::new(&instance_path), &name, disabled)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn read_schematic_details(
+    instance_path: String,
+    relative_path: String,
+) -> Result<schematics::SchematicDetails, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        schematics::read_schematic_details(
+            std::path::Path::new(&instance_path),
+            std::path::Path::new(&relative_path),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn rename_schematic(
+    instance_path: String,
+    relative_path: String,
+    name: String,
+) -> Result<resources::ResourceFile, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        resources::rename_schematic(std::path::Path::new(&instance_path), &relative_path, &name)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -81,6 +126,9 @@ pub fn run() {
             list_saves,
             list_resource_files,
             set_mod_disabled,
+            read_mod_compatibility,
+            rename_schematic,
+            read_schematic_details,
             read_save_details,
             rename_world
         ])

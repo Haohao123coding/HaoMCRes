@@ -1,16 +1,118 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 const DISABLED_SUFFIX: &str = ".disabled";
+const SCHEMATIC_DIRECTORIES: &[&str] = &["schematics", "blueprints"];
+
+fn schematic_extension(name: &str) -> Option<&str> {
+    let (_, extension) = name.rsplit_once('.')?;
+    match extension.to_ascii_lowercase().as_str() {
+        "litematic" | "schem" | "schematic" | "nbt" | "blueprint" => Some(extension),
+        _ => None,
+    }
+}
+
+fn rename_file(source: &Path, target: &Path, target_name: &str) -> io::Result<()> {
+    renamest::rename_exclusive(source, target).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("已存在同名文件：{target_name}"),
+            )
+        } else {
+            error
+        }
+    })
+}
+
+pub(crate) fn schematic_file(
+    instance_path: &Path,
+    relative: &Path,
+) -> io::Result<(PathBuf, fs::Metadata)> {
+    let mut components = relative.components();
+    let invalid_path = || io::Error::new(io::ErrorKind::InvalidInput, "无效的投影文件路径。");
+    let Some(Component::Normal(root)) = components.next() else {
+        return Err(invalid_path());
+    };
+    if !root
+        .to_str()
+        .is_some_and(|name| SCHEMATIC_DIRECTORIES.contains(&name))
+        || !components
+            .clone()
+            .all(|part| matches!(part, Component::Normal(_)))
+        || components.next().is_none()
+    {
+        return Err(invalid_path());
+    }
+    let source_name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid_path)?;
+    schematic_extension(source_name).ok_or_else(invalid_path)?;
+    let root = fs::canonicalize(instance_path.join(root))?;
+    let directory =
+        fs::canonicalize(instance_path.join(relative.parent().ok_or_else(invalid_path)?))?;
+    if !directory.starts_with(&root) {
+        return Err(invalid_path());
+    }
+    let source = directory.join(source_name);
+    let metadata = fs::symlink_metadata(&source)?;
+    if !metadata.is_file() {
+        return Err(invalid_path());
+    }
+    Ok((source, metadata))
+}
+
+pub fn rename_schematic(
+    instance_path: &Path,
+    relative_path: &str,
+    name: &str,
+) -> io::Result<ResourceFile> {
+    let name = name.trim();
+    if name.is_empty()
+        || matches!(name, "." | "..")
+        || name
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "请输入有效的投影名称。",
+        ));
+    }
+
+    let relative = Path::new(relative_path);
+    let (source, metadata) = schematic_file(instance_path, relative)?;
+    let source_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "无效的投影文件名。"))?;
+    let extension = schematic_extension(source_name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "无效的投影扩展名。"))?;
+    let target_name = format!("{name}.{extension}");
+    if target_name != source_name {
+        rename_file(&source, &source.with_file_name(&target_name), &target_name)?;
+    }
+
+    Ok(ResourceFile {
+        relative_path: relative
+            .with_file_name(&target_name)
+            .to_string_lossy()
+            .into_owned(),
+        name: target_name,
+        size_bytes: metadata.len(),
+        disabled: false,
+    })
+}
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ResourceKind {
     Mods,
-    Blueprints,
+    Schematics,
 }
 
 #[derive(Serialize)]
@@ -33,11 +135,10 @@ fn mod_is_disabled(name: &str) -> Option<bool> {
     }
 }
 
-pub fn set_mod_disabled(
+pub(crate) fn mod_file(
     instance_path: &Path,
     name: &str,
-    disabled: bool,
-) -> io::Result<ResourceFile> {
+) -> io::Result<(PathBuf, fs::Metadata, bool)> {
     if !matches!(Path::new(name).components().next(), Some(Component::Normal(part)) if part == name)
         || (cfg!(windows) && name.contains(':'))
     {
@@ -48,8 +149,7 @@ pub fn set_mod_disabled(
     }
     let was_disabled = mod_is_disabled(name)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "无效的模组文件后缀。"))?;
-    let directory = instance_path.join("mods");
-    let source = directory.join(name);
+    let source = instance_path.join("mods").join(name);
     let metadata = fs::symlink_metadata(&source)?;
     if !metadata.is_file() {
         return Err(io::Error::new(
@@ -58,6 +158,15 @@ pub fn set_mod_disabled(
         ));
     }
 
+    Ok((source, metadata, was_disabled))
+}
+
+pub fn set_mod_disabled(
+    instance_path: &Path,
+    name: &str,
+    disabled: bool,
+) -> io::Result<ResourceFile> {
+    let (source, metadata, was_disabled) = mod_file(instance_path, name)?;
     let target_name = match (was_disabled, disabled) {
         (false, true) => format!("{name}{DISABLED_SUFFIX}"),
         (true, false) => name[..name.len() - DISABLED_SUFFIX.len()].to_owned(),
@@ -68,16 +177,7 @@ pub fn set_mod_disabled(
         .to_string_lossy()
         .into_owned();
     if was_disabled != disabled {
-        renamest::rename_exclusive(&source, directory.join(&target_name)).map_err(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("已存在同名文件：{target_name}"),
-                )
-            } else {
-                error
-            }
-        })?;
+        rename_file(&source, &source.with_file_name(&target_name), &target_name)?;
     }
 
     Ok(ResourceFile {
@@ -94,7 +194,7 @@ pub fn list_resource_files(
 ) -> io::Result<Vec<ResourceFile>> {
     let directories: &[&str] = match kind {
         ResourceKind::Mods => &["mods"],
-        ResourceKind::Blueprints => &["schematics", "blueprints"],
+        ResourceKind::Schematics => SCHEMATIC_DIRECTORIES,
     };
     let mut pending: Vec<_> = directories
         .iter()
@@ -111,7 +211,7 @@ pub fn list_resource_files(
             let entry = entry?;
             let file_type = entry.file_type()?;
             let path = entry.path();
-            if file_type.is_dir() && matches!(kind, ResourceKind::Blueprints) {
+            if file_type.is_dir() && matches!(kind, ResourceKind::Schematics) {
                 pending.push(path);
                 continue;
             }
@@ -121,14 +221,9 @@ pub fn list_resource_files(
 
             let name = entry.file_name().to_string_lossy().into_owned();
             let mod_state = mod_is_disabled(&name);
-            let lower_name = name.to_ascii_lowercase();
             let matches = match kind {
                 ResourceKind::Mods => mod_state.is_some(),
-                ResourceKind::Blueprints => {
-                    [".litematic", ".schem", ".schematic", ".nbt", ".blueprint"]
-                        .iter()
-                        .any(|extension| lower_name.ends_with(extension))
-                }
+                ResourceKind::Schematics => schematic_extension(&name).is_some(),
             };
             if matches {
                 files.push(ResourceFile {
@@ -156,6 +251,37 @@ pub fn list_resource_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renaming_schematic_keeps_directory_extension_and_contents() {
+        let instance = tempfile::tempdir().unwrap();
+        let relative = Path::new("schematics").join("castle").join("Tower.NBT");
+        let source = instance.path().join(&relative);
+        let directory = source.parent().unwrap();
+        fs::create_dir_all(directory).unwrap();
+        fs::write(&source, b"tower").unwrap();
+        fs::write(directory.join("Other.NBT"), b"other").unwrap();
+        let path = relative.to_str().unwrap();
+
+        assert!(rename_schematic(instance.path(), path, "../Outside").is_err());
+        assert!(rename_schematic(instance.path(), "mods/Tower.NBT", "New").is_err());
+        assert_eq!(
+            rename_schematic(instance.path(), path, "Other")
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let result = rename_schematic(instance.path(), path, " New Tower ").unwrap();
+        assert_eq!(result.name, "New Tower.NBT");
+        assert_eq!(
+            result.relative_path,
+            relative.with_file_name("New Tower.NBT").to_str().unwrap()
+        );
+        assert_eq!(fs::read(directory.join("New Tower.NBT")).unwrap(), b"tower");
+        assert_eq!(fs::read(directory.join("Other.NBT")).unwrap(), b"other");
+        assert!(!source.exists());
+    }
 
     #[test]
     fn toggling_mods_preserves_contents_and_refuses_conflicts() {
