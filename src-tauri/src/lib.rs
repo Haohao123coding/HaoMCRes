@@ -2,7 +2,7 @@ mod resources;
 mod saves;
 
 #[tauri::command]
-async fn list_saves(instance_path: String) -> Result<Vec<String>, String> {
+async fn list_saves(instance_path: String) -> Result<Vec<saves::SaveSummary>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         saves::list_saves(std::path::Path::new(&instance_path))
     })
@@ -37,6 +37,20 @@ async fn read_save_details(
     .map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+async fn rename_world(
+    instance_path: String,
+    save_folder: String,
+    name: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        saves::rename_world(std::path::Path::new(&instance_path), &save_folder, &name)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
 fn greet(name: &str) -> String {
@@ -52,7 +66,8 @@ pub fn run() {
             greet,
             list_saves,
             list_resource_files,
-            read_save_details
+            read_save_details,
+            rename_world
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1359,6 +1359,7 @@ dependencies = [
 name = "haomcres"
 version = "1.0.0-alpha.1"
 dependencies = [
+ "cesu8",
  "fastnbt",
  "flate2",
  "serde",
@@ -1367,6 +1368,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
+ "tempfile",
 ]
 
 [[package]]

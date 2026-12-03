@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { type CSSProperties, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
+import { type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import "./App.css";
 
 type Instance = {
@@ -10,7 +10,8 @@ type Instance = {
 const resourceLabels = { saves: "存档", mods: "模组", blueprints: "蓝图" };
 type ResourceCategory = keyof typeof resourceLabels;
 type ResourceFile = { name: string; relativePath: string; sizeBytes: number };
-type Resource = { kind: "save"; name: string } | (ResourceFile & { kind: "file" });
+type SaveSummary = { name: string; worldName: string | null };
+type Resource = (SaveSummary & { kind: "save" }) | (ResourceFile & { kind: "file" });
 
 type SaveDetails = {
   name: string | null;
@@ -57,8 +58,8 @@ function resourceKey(resource: Resource) {
 
 async function readResources(instancePath: string, category: ResourceCategory): Promise<Resource[]> {
   if (category === "saves") {
-    const names = await invoke<string[]>("list_saves", { instancePath });
-    return names.map((name) => ({ kind: "save", name }));
+    const saves = await invoke<SaveSummary[]>("list_saves", { instancePath });
+    return saves.map((save) => ({ ...save, kind: "save" }));
   }
 
   const files = await invoke<ResourceFile[]>("list_resource_files", { instancePath, kind: category });
@@ -117,7 +118,53 @@ function SaveInfo({ details }: { details: SaveDetails }) {
   );
 }
 
-function ResourceInfo({ selection }: { selection: SelectedResource }) {
+function RenameWorld({ name, onRename }: { name: string; onRename: (name: string) => Promise<void> }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (saving || !draft.trim()) return;
+    setSaving(true);
+    setError("");
+    try {
+      await onRename(draft);
+      setEditing(false);
+    } catch (error) {
+      setError(String(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (!editing) {
+    return <button type="button" onClick={() => {
+      setDraft(name);
+      setError("");
+      setEditing(true);
+    }}>重命名世界</button>;
+  }
+
+  return (
+    <form className="rename-world" onSubmit={submit}>
+      <label>
+        新的世界名称
+        <input value={draft} onChange={(event) => setDraft(event.target.value)} disabled={saving} required autoFocus />
+      </label>
+      <p>请先退出游戏中的这个世界。</p>
+      {error && <p role="alert">{error}</p>}
+      <button type="submit" disabled={saving || !draft.trim()}>{saving ? "正在保存…" : "保存名称"}</button>
+      <button type="button" disabled={saving} onClick={() => setEditing(false)}>取消</button>
+    </form>
+  );
+}
+
+function ResourceInfo({ selection, onRename }: {
+  selection: SelectedResource;
+  onRename: (name: string) => Promise<void>;
+}) {
   const { item, details } = selection;
   if (item.kind === "file") {
     return (
@@ -135,7 +182,12 @@ function ResourceInfo({ selection }: { selection: SelectedResource }) {
   if (details === null) {
     return <p role="alert">无法读取该存档的 level.dat。</p>;
   }
-  return <SaveInfo details={details} />;
+  return (
+    <>
+      <RenameWorld name={details.name ?? item.name} onRename={onRename} />
+      <SaveInfo details={details} />
+    </>
+  );
 }
 
 function App() {
@@ -219,6 +271,21 @@ function App() {
       console.error("Failed to read save details", error);
     }
     setSelection((current) => current === nextSelection ? { item, details } : current);
+  }
+
+  async function renameWorld(name: string) {
+    if (!instance || selection?.item.kind !== "save") return;
+    const item = selection.item;
+    const renamed = await invoke<string>("rename_world", {
+      instancePath: instance.folder,
+      saveFolder: item.name,
+      name,
+    });
+    const updatedItem = { ...item, worldName: renamed };
+    setResources((current) => current?.map((resource) => resource === item ? updatedItem : resource) ?? current);
+    setSelection((current) => current?.item === item && current.details
+      ? { item: updatedItem, details: { ...current.details, name: renamed } }
+      : current);
   }
 
   function startResize(event: PointerEvent<HTMLDivElement>) {
@@ -323,6 +390,9 @@ function App() {
                       onClick={() => selectResource(instance.folder, item)}
                     >
                       {item.name}
+                      {item.kind === "save" && item.worldName && (
+                        <span className="world-name">{item.worldName}</span>
+                      )}
                     </button>
                   </li>
                 ))}
@@ -353,7 +423,7 @@ function App() {
             {selection ? (
               <>
                 <p className="save-folder">{selection.item.name}</p>
-                <ResourceInfo selection={selection} />
+                <ResourceInfo selection={selection} onRename={renameWorld} />
               </>
             ) : (
               <p>选择一个{resourceLabel}查看信息。</p>
