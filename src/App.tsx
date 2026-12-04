@@ -48,6 +48,7 @@ type SaveDetails = {
   };
   timeTicks: string;
   lastPlayed: number | null;
+  wasModded: boolean;
 };
 
 type SelectedResource = {
@@ -57,16 +58,24 @@ type SelectedResource = {
 
 type SaveEdit =
   | { field: "name"; value: string }
+  | { field: "gameMode"; value: number }
   | { field: "difficulty"; value: string }
-  | { field: "allowCommands"; value: boolean };
+  | { field: "hardcore" | "difficultyLocked" | "allowCommands"; value: boolean };
 
-const gameModes = ["生存", "创造", "冒险", "旁观"];
-const difficultyNames = new Map([
+const gameModes = [
+  ["0", "生存"],
+  ["1", "创造"],
+  ["2", "冒险"],
+  ["3", "旁观"],
+] as const;
+const difficultyOptions = [
   ["peaceful", "和平"],
   ["easy", "简单"],
   ["normal", "普通"],
   ["hard", "困难"],
-]);
+] as const;
+const yesNoOptions = [["true", "是"], ["false", "否"]] as const;
+const onOffOptions = [["true", "开启"], ["false", "关闭"]] as const;
 const minListWidth = 25;
 const maxListWidth = 75;
 const dateTimeFormat = new Intl.DateTimeFormat("zh-CN", {
@@ -110,6 +119,37 @@ function clampListWidth(width: number) {
   return Math.min(maxListWidth, Math.max(minListWidth, width));
 }
 
+function SaveSelect({ label, value, options, unknownLabel = value, disabled, onChange }: {
+  label: string;
+  value: string;
+  options: readonly (readonly [string, string])[];
+  unknownLabel?: string;
+  disabled: boolean;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <>
+      <dt>{label}</dt>
+      <dd>
+        <div className="select-picker save-setting-picker">
+          <select
+            className="save-setting"
+            aria-label={label}
+            value={value}
+            disabled={disabled}
+            onChange={(event) => onChange(event.target.value)}
+          >
+            {!options.some(([option]) => option === value) && (
+              <option value={value} disabled>{unknownLabel}</option>
+            )}
+            {options.map(([option, text]) => <option key={option} value={option}>{text}</option>)}
+          </select>
+        </div>
+      </dd>
+    </>
+  );
+}
+
 function SaveInfo({ details, folder, onEdit }: {
   details: SaveDetails;
   folder: string;
@@ -120,7 +160,6 @@ function SaveInfo({ details, folder, onEdit }: {
   const version = details.version || (details.dataVersion === null
     ? "未知"
     : `数据版本 ${details.dataVersion}`);
-  const mode = details.gameMode === null ? "未知" : (gameModes[details.gameMode] ?? "未知");
 
   async function save(edit: SaveEdit) {
     setSaving(true);
@@ -140,7 +179,7 @@ function SaveInfo({ details, folder, onEdit }: {
     <>
       <dl className="save-fields">
         <dt>世界名称</dt>
-        <dd>
+        <dd className="world-name-field">
           <InlineTextEdit
             value={details.name ?? folder}
             displayValue={details.name || "未知"}
@@ -155,46 +194,42 @@ function SaveInfo({ details, folder, onEdit }: {
         <dd>{version}</dd>
         <dt>数据版本</dt>
         <dd>{details.dataVersion ?? -1}</dd>
-        <dt>默认游戏模式</dt>
-        <dd>{mode}</dd>
-        <dt>难度</dt>
-        <dd>
-          <div className="select-picker save-setting-picker">
-            <select
-              className="save-setting"
-              aria-label="难度"
-              value={details.difficulty}
-              disabled={saving}
-              onChange={(event) => changeSetting({ field: "difficulty", value: event.target.value })}
-            >
-              {!difficultyNames.has(details.difficulty) && (
-                <option value={details.difficulty} disabled>{details.difficulty}</option>
-              )}
-              {Array.from(difficultyNames, ([value, label]) => (
-                <option key={value} value={value}>{label}</option>
-              ))}
-            </select>
-          </div>
-        </dd>
-        <dt>极限模式</dt>
-        <dd>{details.hardcore ? "开启" : "关闭"}</dd>
-        <dt>难度锁定</dt>
-        <dd>{details.difficultyLocked ? "是" : "否"}</dd>
-        <dt>允许命令</dt>
-        <dd>
-          <div className="select-picker save-setting-picker">
-            <select
-              className="save-setting"
-              aria-label="允许命令"
-              value={String(details.allowCommands)}
-              disabled={saving}
-              onChange={(event) => changeSetting({ field: "allowCommands", value: event.target.value === "true" })}
-            >
-              <option value="true">是</option>
-              <option value="false">否</option>
-            </select>
-          </div>
-        </dd>
+        <SaveSelect
+          label="默认游戏模式"
+          value={String(details.gameMode)}
+          options={gameModes}
+          unknownLabel="未知"
+          disabled={saving}
+          onChange={(value) => changeSetting({ field: "gameMode", value: Number(value) })}
+        />
+        <SaveSelect
+          label="难度"
+          value={details.difficulty}
+          options={difficultyOptions}
+          disabled={saving}
+          onChange={(value) => changeSetting({ field: "difficulty", value })}
+        />
+        <SaveSelect
+          label="极限模式"
+          value={String(details.hardcore)}
+          options={onOffOptions}
+          disabled={saving}
+          onChange={(value) => changeSetting({ field: "hardcore", value: value === "true" })}
+        />
+        <SaveSelect
+          label="难度锁定"
+          value={String(details.difficultyLocked)}
+          options={yesNoOptions}
+          disabled={saving}
+          onChange={(value) => changeSetting({ field: "difficultyLocked", value: value === "true" })}
+        />
+        <SaveSelect
+          label="允许命令"
+          value={String(details.allowCommands)}
+          options={yesNoOptions}
+          disabled={saving}
+          onChange={(value) => changeSetting({ field: "allowCommands", value: value === "true" })}
+        />
         <dt>出生点维度</dt>
         <dd>{details.spawn.dimension}</dd>
         <dt>出生点坐标</dt>
@@ -207,6 +242,8 @@ function SaveInfo({ details, folder, onEdit }: {
         <dd>{details.timeTicks} 刻</dd>
         <dt>上次游玩</dt>
         <dd>{formatTimestamp(details.lastPlayed)}</dd>
+        <dt title="WasModded">曾由修改版保存</dt>
+        <dd>{details.wasModded ? "是" : "否"}</dd>
       </dl>
       {saving && <p role="status">正在保存存档设置…</p>}
       {error && <p role="alert">保存失败。{error}</p>}
@@ -252,7 +289,7 @@ function InlineTextEdit({
   if (!editing) {
     return (
       <span className="save-name">
-        <span>{displayValue}</span>
+        <span title={displayValue}>{displayValue}</span>
         <button type="button" aria-label={actionLabel} disabled={disabled} onClick={() => {
           setDraft(value);
           setError("");
@@ -404,8 +441,13 @@ function SchematicInfo({ instancePath, item, onRename }: {
   );
 }
 
-function ModCompatibilityInfo({ instancePath, name }: { instancePath: string; name: string }) {
+function ModInfo({ instancePath, item, onToggle }: {
+  instancePath: string;
+  item: ResourceFile;
+  onToggle?: () => Promise<void>;
+}) {
   const [compatibility, setCompatibility] = useState<ModCompatibility | null>();
+  const { name } = item;
 
   useEffect(() => {
     let active = true;
@@ -420,20 +462,23 @@ function ModCompatibilityInfo({ instancePath, name }: { instancePath: string; na
     return () => { active = false; };
   }, [instancePath, name]);
 
-  if (compatibility === undefined) return <p role="status">正在读取模组兼容信息…</p>;
-  if (compatibility === null) return <p role="alert">无法读取模组兼容信息。</p>;
-
   return (
     <>
+      {onToggle && <ModToggle disabled={item.disabled} onToggle={onToggle} />}
       <dl className="save-fields">
-        {compatibility.loaders.length === 0 ? (
+        <dt>相对路径</dt>
+        <dd>{item.relativePath}</dd>
+        <dt>文件大小</dt>
+        <dd>{sizeFormat.format(item.sizeBytes)} 字节</dd>
+        {compatibility?.loaders.length === 0 && (
           <>
             <dt>加载器</dt>
             <dd>未识别</dd>
             <dt>Minecraft 版本</dt>
             <dd>未声明</dd>
           </>
-        ) : compatibility.loaders.map(({ loader, minecraft }) => (
+        )}
+        {compatibility?.loaders.map(({ loader, minecraft }) => (
           <Fragment key={loader}>
             <dt>加载器</dt>
             <dd>{loader}</dd>
@@ -442,7 +487,9 @@ function ModCompatibilityInfo({ instancePath, name }: { instancePath: string; na
           </Fragment>
         ))}
       </dl>
-      {compatibility.incomplete && <p role="alert">部分模组元数据无法读取。</p>}
+      {compatibility === undefined && <p role="status">正在读取模组兼容信息…</p>}
+      {compatibility === null && <p role="alert">无法读取模组兼容信息。</p>}
+      {compatibility?.incomplete && <p role="alert">部分模组元数据无法读取。</p>}
     </>
   );
 }
@@ -459,18 +506,7 @@ function ResourceInfo({ selection, instancePath, onEditSave, onRenameSchematic, 
     if (onRenameSchematic) {
       return <SchematicInfo instancePath={instancePath} item={item} onRename={onRenameSchematic} />;
     }
-    return (
-      <>
-        {onToggleMod && <ModToggle disabled={item.disabled} onToggle={onToggleMod} />}
-        <dl className="save-fields">
-          <dt>相对路径</dt>
-          <dd>{item.relativePath}</dd>
-          <dt>文件大小</dt>
-          <dd>{sizeFormat.format(item.sizeBytes)} 字节</dd>
-        </dl>
-        {onToggleMod && <ModCompatibilityInfo instancePath={instancePath} name={item.name} />}
-      </>
-    );
+    return <ModInfo instancePath={instancePath} item={item} onToggle={onToggleMod} />;
   }
   if (details === undefined) {
     return <p role="status">正在读取存档信息…</p>;

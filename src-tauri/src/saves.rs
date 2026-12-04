@@ -17,7 +17,10 @@ static SAVE_EDIT_LOCK: Mutex<()> = Mutex::new(());
 #[serde(tag = "field", content = "value", rename_all = "camelCase")]
 pub enum SaveEdit {
     Name(String),
+    GameMode(i32),
     Difficulty(Difficulty),
+    Hardcore(bool),
+    DifficultyLocked(bool),
     AllowCommands(bool),
 }
 
@@ -55,6 +58,7 @@ pub struct SaveDetails {
     spawn: SpawnDetails,
     time_ticks: String,
     last_played: Option<i64>,
+    was_modded: bool,
 }
 
 #[derive(Serialize)]
@@ -94,6 +98,7 @@ struct LevelData {
     spawn_angle: Option<f32>,
     time: Option<i64>,
     last_played: Option<i64>,
+    was_modded: Option<i8>,
 }
 
 #[derive(Default, Deserialize)]
@@ -247,6 +252,7 @@ fn save_details(data: LevelData) -> SaveDetails {
         },
         time_ticks: data.time.unwrap_or_default().to_string(),
         last_played: data.last_played,
+        was_modded: data.was_modded.unwrap_or_default() != 0,
     }
 }
 
@@ -257,6 +263,34 @@ fn append_string_payload(tag: &mut Vec<u8>, value: &str) -> io::Result<()> {
     tag.extend(length.to_be_bytes());
     tag.extend_from_slice(&encoded);
     Ok(())
+}
+
+fn named_tag(kind: u8, name: &str, payload: &[u8]) -> Vec<u8> {
+    let mut tag = vec![kind];
+    tag.extend((name.len() as u16).to_be_bytes());
+    tag.extend_from_slice(name.as_bytes());
+    tag.extend_from_slice(payload);
+    tag
+}
+
+fn difficulty_edit(
+    original: &[u8],
+    data: &LevelData,
+    legacy: (&str, Vec<u8>),
+    modern: (&str, Vec<u8>),
+) -> io::Result<(std::ops::Range<usize>, Vec<u8>)> {
+    if data.difficulty_settings.is_some() {
+        let range = tag_range(original, &["Data", "difficulty_settings"], modern.0)?;
+        Ok((range, modern.1))
+    } else if data.data_version >= Some(DIFFICULTY_SETTINGS_DATA_VERSION) {
+        let range = tag_range(original, &["Data"], "difficulty_settings")?;
+        let mut compound = named_tag(10, "difficulty_settings", &modern.1);
+        compound.push(0);
+        Ok((range, compound))
+    } else {
+        let range = tag_range(original, &["Data"], legacy.0)?;
+        Ok((range, legacy.1))
+    }
 }
 
 pub fn edit_save(
@@ -283,24 +317,49 @@ pub fn edit_save(
             append_string_payload(&mut tag, name)?;
             (tag_range(&original, &["Data"], "LevelName")?, tag)
         }
-        SaveEdit::Difficulty(difficulty) => {
-            if data.difficulty_settings.is_some() {
-                let mut tag = b"\x08\x00\x0adifficulty".to_vec();
-                append_string_payload(&mut tag, difficulty.name())?;
-                (
-                    tag_range(&original, &["Data", "difficulty_settings"], "difficulty")?,
-                    tag,
-                )
-            } else if data.data_version >= Some(DIFFICULTY_SETTINGS_DATA_VERSION) {
-                let mut tag = b"\x0a\x00\x13difficulty_settings\x08\x00\x0adifficulty".to_vec();
-                append_string_payload(&mut tag, difficulty.name())?;
-                tag.push(0);
-                (tag_range(&original, &["Data"], "difficulty_settings")?, tag)
-            } else {
-                let mut tag = b"\x01\x00\x0aDifficulty".to_vec();
-                tag.push(difficulty as u8);
-                (tag_range(&original, &["Data"], "Difficulty")?, tag)
+        SaveEdit::GameMode(mode) => {
+            if !(0..=3).contains(&mode) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "无效的默认游戏模式。",
+                ));
             }
+            let range = tag_range(&original, &["Data"], "GameType")?;
+            (range, named_tag(3, "GameType", &mode.to_be_bytes()))
+        }
+        SaveEdit::Difficulty(difficulty) => {
+            let mut tag = named_tag(8, "difficulty", &[]);
+            append_string_payload(&mut tag, difficulty.name())?;
+            difficulty_edit(
+                &original,
+                &data,
+                (
+                    "Difficulty",
+                    named_tag(1, "Difficulty", &[difficulty as u8]),
+                ),
+                ("difficulty", tag),
+            )?
+        }
+        SaveEdit::Hardcore(enabled) => {
+            let tag = named_tag(1, "hardcore", &[u8::from(enabled)]);
+            difficulty_edit(
+                &original,
+                &data,
+                ("hardcore", tag.clone()),
+                ("hardcore", tag),
+            )?
+        }
+        SaveEdit::DifficultyLocked(enabled) => {
+            let payload = [u8::from(enabled)];
+            difficulty_edit(
+                &original,
+                &data,
+                (
+                    "DifficultyLocked",
+                    named_tag(1, "DifficultyLocked", &payload),
+                ),
+                ("locked", named_tag(1, "locked", &payload)),
+            )?
         }
         SaveEdit::AllowCommands(enabled) => {
             let mut tag = b"\x01\x00\x0dallowCommands".to_vec();
@@ -389,6 +448,21 @@ mod tests {
     }
 
     #[test]
+    fn reads_was_modded_and_defaults_to_false() {
+        for (tag, expected) in [
+            (&b""[..], false),
+            (&b"\x01\x00\x09WasModded\x00"[..], false),
+            (&b"\x01\x00\x09WasModded\x01"[..], true),
+        ] {
+            let bytes = [&b"\x0a\x00\x00\x0a\x00\x04Data"[..], tag, b"\x00\x00"].concat();
+            assert_eq!(
+                save_details(parse_level(&bytes).unwrap().data).was_modded,
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn edits_settings_in_legacy_and_modern_saves() {
         let start = b"\x0a\x00\x00\x0a\x00\x04Data\x03\x00\x08GameType\x00\x00\x00\x01";
         let end = b"\x0a\x00\x03Mod\x01\x00\x0dallowCommands\x01\x00\x00\x00";
@@ -466,6 +540,52 @@ mod tests {
                 ]
                 .concat(),
                 updated
+            );
+
+            assert!(edit_save(instance.path(), "World", SaveEdit::GameMode(4)).is_err());
+            assert_eq!(read_level_bytes(&path).unwrap(), after_commands);
+            edit_save(instance.path(), "World", SaveEdit::GameMode(2)).unwrap();
+            edit_save(instance.path(), "World", SaveEdit::Hardcore(true)).unwrap();
+            edit_save(
+                instance.path(),
+                "World",
+                SaveEdit::DifficultyLocked(!locked),
+            )
+            .unwrap();
+            let details = read_save_details(instance.path(), "World").unwrap();
+            assert_eq!(details.game_mode, Some(2));
+            assert!(details.hardcore);
+            assert_eq!(details.difficulty_locked, !locked);
+            assert_eq!(details.difficulty, "hard");
+            assert!(!details.allow_commands);
+
+            let after_settings = read_level_bytes(&path).unwrap();
+            let game_type = tag_range(&after_settings, &["Data"], "GameType").unwrap();
+            assert_eq!(
+                &after_settings[game_type],
+                b"\x03\x00\x08GameType\x00\x00\x00\x02"
+            );
+            let hardcore = tag_range(&after_settings, parents, "hardcore").unwrap();
+            assert_eq!(&after_settings[hardcore], b"\x01\x00\x08hardcore\x01");
+            let lock_name = if parents.len() == 1 {
+                "DifficultyLocked"
+            } else {
+                "locked"
+            };
+            let lock = tag_range(&after_settings, parents, lock_name).unwrap();
+            assert_eq!(
+                &after_settings[lock],
+                named_tag(1, lock_name, &[u8::from(!locked)])
+            );
+            assert!(
+                after_settings
+                    .windows(mod_compound.len())
+                    .any(|bytes| bytes == mod_compound)
+            );
+            assert!(
+                !edit_save(instance.path(), "World", SaveEdit::Hardcore(false))
+                    .unwrap()
+                    .hardcore
             );
         }
     }

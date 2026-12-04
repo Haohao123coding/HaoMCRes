@@ -252,6 +252,7 @@ body {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
   gap: 0.625rem 1rem;
+  line-height: 1.5;
 }
 
 .save-fields dd {
@@ -263,6 +264,32 @@ body {
   align-items: baseline;
   flex-wrap: wrap;
   gap: 0.375rem;
+}
+
+.world-name-field > span.save-name {
+  --rename-gap: 0.375rem;
+  --rename-width: calc(3rem + 2px);
+  position: relative;
+  display: block;
+  inline-size: fit-content;
+  max-inline-size: calc(100% - var(--rename-width) - var(--rename-gap));
+}
+
+.world-name-field > span.save-name > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.world-name-field > span.save-name > button {
+  position: absolute;
+  box-sizing: border-box;
+  inline-size: var(--rename-width);
+  padding-inline: 0;
+  inset-block-start: 50%;
+  inset-inline-start: calc(100% + var(--rename-gap));
+  transform: translateY(-50%);
 }
 
 .save-name-edit {
@@ -301,14 +328,49 @@ body {
 }
 
 .save-setting-picker {
-  --select-arrow-inset: 0.25rem;
+  --arrow-space: 1.375rem;
+  --select-arrow-inset: calc(0.25rem - var(--arrow-space));
   width: fit-content;
   max-width: 100%;
 }
 
-.save-setting {
-  padding: 0 1.375rem 0 0;
+select.save-setting {
+  --option-inset: 0.375rem;
+  width: auto;
+  max-width: calc(100% + var(--arrow-space));
+  min-block-size: 0;
+  margin-inline-end: calc(-1 * var(--arrow-space));
+  padding: 0 var(--arrow-space) 0 0;
   font: inherit;
+}
+
+@supports (appearance: base-select) {
+  select.save-setting,
+  .save-setting::picker(select) {
+    appearance: base-select;
+  }
+
+  .save-setting::picker-icon,
+  .save-setting option::checkmark {
+    display: none;
+  }
+
+  .save-setting::picker(select) {
+    margin-inline-start: calc(-1 * var(--option-inset));
+    min-inline-size: calc(anchor-size(width) - var(--arrow-space) + var(--option-inset));
+    border: 1px solid var(--divider-color);
+    background: Canvas;
+    color: CanvasText;
+  }
+
+  .save-setting option {
+    padding-inline: calc(var(--option-inset) - 1px) var(--option-inset);
+  }
+
+  .save-setting option:checked {
+    background: SelectedItem;
+    color: SelectedItemText;
+  }
 }
 
 .select-picker > select:disabled {

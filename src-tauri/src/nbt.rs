@@ -37,7 +37,9 @@ pub(crate) fn tag_range(bytes: &[u8], parents: &[&str], tag: &str) -> io::Result
                 ));
             }
             Value::CompoundEnd | Value::ListEnd => depth -= 1,
-            Value::String(Some(name), _) | Value::Byte(Some(name), _)
+            Value::String(Some(name), _)
+            | Value::Byte(Some(name), _)
+            | Value::Int(Some(name), _)
                 if matched == parents.len() && depth == matched + 1 && name == tag =>
             {
                 return Ok(start..parser.get_ref().position() as usize);
