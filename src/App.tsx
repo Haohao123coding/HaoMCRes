@@ -600,7 +600,7 @@ function App() {
 
     try {
       const selected = await open({
-        title: "选择游戏实例文件夹",
+        title: "选择游戏文件夹",
         directory: true,
       });
 
@@ -728,9 +728,9 @@ function App() {
   return (
     <main className="app">
       <header className="instance-bar">
-        <h1>已选游戏实例</h1>
+        <h1>已选游戏文件夹</h1>
         <button type="button" onClick={chooseInstance} disabled={isChoosing}>
-          选择游戏实例文件夹
+          选择游戏文件夹
         </button>
         {instance && (
           <>
@@ -768,13 +768,13 @@ function App() {
           <div className="panel-scroll" key={JSON.stringify([instance?.folder, category])}>
             {error && <p role="alert">{error}</p>}
             {!instance ? (
-              <p>请先选择游戏实例。</p>
+              <p>请先选择游戏文件夹。</p>
             ) : resources === undefined ? (
               <p role="status">正在读取{resourceLabel}…</p>
             ) : resources === null ? (
               <p role="alert">无法读取{resourceLabel}目录。</p>
             ) : resources.length === 0 ? (
-              <p>该实例没有{resourceLabel}。</p>
+              <p>该游戏文件夹中没有{resourceLabel}。</p>
             ) : (
               <ul>
                 {resources.map((item) => (
