@@ -36,6 +36,7 @@ type SaveDetails = {
   name: string | null;
   version: string | null;
   dataVersion: number | null;
+  clientJarPath: string | null;
   gameMode: number | null;
   difficulty: string;
   hardcore: boolean;
@@ -151,10 +152,11 @@ function SaveSelect({ label, value, options, unknownLabel = value, disabled, onC
   );
 }
 
-function SaveInfo({ details, folder, onEdit }: {
+function SaveInfo({ details, folder, onEdit, showDebugInfo }: {
   details: SaveDetails;
   folder: string;
   onEdit: (edit: SaveEdit) => Promise<void>;
+  showDebugInfo: boolean;
 }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -176,79 +178,109 @@ function SaveInfo({ details, folder, onEdit }: {
     void save(edit).catch((error) => setError(String(error)));
   }
 
+  const fields = [
+    <Fragment key="name">
+      <dt>世界名称</dt>
+      <dd className="world-name-field">
+        <InlineTextEdit
+          value={details.name ?? folder}
+          displayValue={details.name || "未知"}
+          fieldLabel="世界名称"
+          buttonLabel="重命名"
+          actionLabel="重命名世界"
+          disabled={saving}
+          onSave={(value) => save({ field: "name", value })}
+        />
+      </dd>
+    </Fragment>,
+    <Fragment key="version">
+      <dt>游戏版本</dt>
+      <dd>{version}</dd>
+    </Fragment>,
+    <Fragment key="data-version">
+      <dt>数据版本</dt>
+      <dd>{details.dataVersion ?? -1}</dd>
+    </Fragment>,
+    <SaveSelect key="game-mode"
+      label="默认游戏模式"
+      value={String(details.gameMode)}
+      options={gameModes}
+      unknownLabel="未知"
+      disabled={saving}
+      onChange={(value) => changeSetting({ field: "gameMode", value: Number(value) })}
+    />,
+    <SaveSelect key="difficulty"
+      label="难度"
+      value={details.difficulty}
+      options={difficultyOptions}
+      disabled={saving}
+      onChange={(value) => changeSetting({ field: "difficulty", value })}
+    />,
+    <SaveSelect key="hardcore"
+      label="极限模式"
+      value={String(details.hardcore)}
+      options={onOffOptions}
+      disabled={saving}
+      onChange={(value) => changeSetting({ field: "hardcore", value: value === "true" })}
+    />,
+    <SaveSelect key="difficulty-locked"
+      label="难度锁定"
+      value={String(details.difficultyLocked)}
+      options={yesNoOptions}
+      disabled={saving}
+      onChange={(value) => changeSetting({ field: "difficultyLocked", value: value === "true" })}
+    />,
+    <SaveSelect key="allow-commands"
+      label="允许命令"
+      value={String(details.allowCommands)}
+      options={yesNoOptions}
+      disabled={saving}
+      onChange={(value) => changeSetting({ field: "allowCommands", value: value === "true" })}
+    />,
+    <Fragment key="spawn-dimension">
+      <dt>出生点维度</dt>
+      <dd>{details.spawn.dimension}</dd>
+    </Fragment>,
+    <Fragment key="spawn-position">
+      <dt>出生点坐标</dt>
+      <dd>{details.spawn.pos.join(", ")}</dd>
+    </Fragment>,
+    <Fragment key="spawn-pitch">
+      <dt>出生点俯仰角</dt>
+      <dd>{details.spawn.pitch}°</dd>
+    </Fragment>,
+    <Fragment key="spawn-yaw">
+      <dt>出生点偏航角</dt>
+      <dd>{details.spawn.yaw}°</dd>
+    </Fragment>,
+    <Fragment key="time">
+      <dt>游戏时间</dt>
+      <dd>{details.timeTicks} 刻</dd>
+    </Fragment>,
+    <Fragment key="last-played">
+      <dt>上次游玩</dt>
+      <dd>{formatTimestamp(details.lastPlayed)}</dd>
+    </Fragment>,
+    <Fragment key="was-modded">
+      <dt title="WasModded">曾由修改版保存</dt>
+      <dd>{details.wasModded ? "是" : "否"}</dd>
+    </Fragment>,
+  ];
+  if (showDebugInfo) {
+    fields.push(
+      <Fragment key="client-jar">
+        <dt>原版 JAR 路径</dt>
+        <dd>{details.clientJarPath ?? "未找到"}</dd>
+      </Fragment>,
+    );
+  }
+  const midpoint = Math.ceil(fields.length / 2);
+
   return (
     <>
       <div className="save-field-columns">
-        <dl className="save-fields">
-          <dt>世界名称</dt>
-          <dd className="world-name-field">
-            <InlineTextEdit
-              value={details.name ?? folder}
-              displayValue={details.name || "未知"}
-              fieldLabel="世界名称"
-              buttonLabel="重命名"
-              actionLabel="重命名世界"
-              disabled={saving}
-              onSave={(value) => save({ field: "name", value })}
-            />
-          </dd>
-          <dt>游戏版本</dt>
-          <dd>{version}</dd>
-          <dt>数据版本</dt>
-          <dd>{details.dataVersion ?? -1}</dd>
-          <SaveSelect
-            label="默认游戏模式"
-            value={String(details.gameMode)}
-            options={gameModes}
-            unknownLabel="未知"
-            disabled={saving}
-            onChange={(value) => changeSetting({ field: "gameMode", value: Number(value) })}
-          />
-          <SaveSelect
-            label="难度"
-            value={details.difficulty}
-            options={difficultyOptions}
-            disabled={saving}
-            onChange={(value) => changeSetting({ field: "difficulty", value })}
-          />
-          <SaveSelect
-            label="极限模式"
-            value={String(details.hardcore)}
-            options={onOffOptions}
-            disabled={saving}
-            onChange={(value) => changeSetting({ field: "hardcore", value: value === "true" })}
-          />
-          <SaveSelect
-            label="难度锁定"
-            value={String(details.difficultyLocked)}
-            options={yesNoOptions}
-            disabled={saving}
-            onChange={(value) => changeSetting({ field: "difficultyLocked", value: value === "true" })}
-          />
-          <SaveSelect
-            label="允许命令"
-            value={String(details.allowCommands)}
-            options={yesNoOptions}
-            disabled={saving}
-            onChange={(value) => changeSetting({ field: "allowCommands", value: value === "true" })}
-          />
-        </dl>
-        <dl className="save-fields">
-          <dt>出生点维度</dt>
-          <dd>{details.spawn.dimension}</dd>
-          <dt>出生点坐标</dt>
-          <dd>{details.spawn.pos.join(", ")}</dd>
-          <dt>出生点俯仰角</dt>
-          <dd>{details.spawn.pitch}°</dd>
-          <dt>出生点偏航角</dt>
-          <dd>{details.spawn.yaw}°</dd>
-          <dt>游戏时间</dt>
-          <dd>{details.timeTicks} 刻</dd>
-          <dt>上次游玩</dt>
-          <dd>{formatTimestamp(details.lastPlayed)}</dd>
-          <dt title="WasModded">曾由修改版保存</dt>
-          <dd>{details.wasModded ? "是" : "否"}</dd>
-        </dl>
+        <dl className="save-fields">{fields.slice(0, midpoint)}</dl>
+        <dl className="save-fields">{fields.slice(midpoint)}</dl>
       </div>
       {saving && <p role="status">正在保存存档设置…</p>}
       {error && <p role="alert">保存失败。{error}</p>}
@@ -499,10 +531,11 @@ function ModInfo({ instancePath, item, onToggle }: {
   );
 }
 
-function ResourceInfo({ selection, instancePath, onEditSave, onRenameSchematic, onToggleMod }: {
+function ResourceInfo({ selection, instancePath, onEditSave, onRenameSchematic, onToggleMod, showDebugInfo }: {
   selection: SelectedResource;
   instancePath: string;
   onEditSave: (edit: SaveEdit) => Promise<void>;
+  showDebugInfo: boolean;
   onRenameSchematic?: (name: string) => Promise<void>;
   onToggleMod?: () => Promise<void>;
 }) {
@@ -519,12 +552,13 @@ function ResourceInfo({ selection, instancePath, onEditSave, onRenameSchematic, 
   if (details === null) {
     return <p role="alert">无法读取该存档的 level.dat。</p>;
   }
-  return <SaveInfo details={details} folder={item.name} onEdit={onEditSave} />;
+  return <SaveInfo details={details} folder={item.name} onEdit={onEditSave} showDebugInfo={showDebugInfo} />;
 }
 
 function App() {
   const [instance, setInstance] = useState<Instance | null>(null);
   const [category, setCategory] = useState<ResourceCategory>("saves");
+  const [showDebugInfo, setShowDebugInfo] = useState(false);
   const [resources, setResources] = useState<Resource[] | null>();
   const [selection, setSelection] = useState<SelectedResource | null>(null);
   const [isChoosing, setIsChoosing] = useState(false);
@@ -784,7 +818,19 @@ function App() {
         />
 
         <section className="save-details" aria-labelledby="save-details-heading">
-          <h2 id="save-details-heading">{resourceLabel}信息</h2>
+          <div className="save-details-header">
+            <h2 id="save-details-heading">{resourceLabel}信息</h2>
+            {category === "saves" && (
+              <button
+                type="button"
+                className="debug-toggle"
+                aria-pressed={showDebugInfo}
+                onClick={() => setShowDebugInfo((current) => !current)}
+              >
+                调试模式
+              </button>
+            )}
+          </div>
           <div className="panel-scroll" key={selection ? resourceKey(selection.item) : undefined} tabIndex={selection ? 0 : undefined}>
             {selection ? (
               <>
@@ -793,6 +839,7 @@ function App() {
                   selection={selection}
                   instancePath={instance?.folder ?? ""}
                   onEditSave={editSave}
+                  showDebugInfo={showDebugInfo}
                   onRenameSchematic={category === "schematics" ? renameSchematic : undefined}
                   onToggleMod={category === "mods" ? toggleMod : undefined}
                 />

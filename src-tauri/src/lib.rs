@@ -1,3 +1,4 @@
+mod client_jar;
 mod mods;
 mod nbt;
 mod resources;
