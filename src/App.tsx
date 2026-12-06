@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Fragment, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import "./App.css";
+import SaveMap from "./SaveMap";
 
 type Instance = {
   folder: string;
@@ -177,77 +178,81 @@ function SaveInfo({ details, folder, onEdit }: {
 
   return (
     <>
-      <dl className="save-fields">
-        <dt>世界名称</dt>
-        <dd className="world-name-field">
-          <InlineTextEdit
-            value={details.name ?? folder}
-            displayValue={details.name || "未知"}
-            fieldLabel="世界名称"
-            buttonLabel="重命名"
-            actionLabel="重命名世界"
+      <div className="save-field-columns">
+        <dl className="save-fields">
+          <dt>世界名称</dt>
+          <dd className="world-name-field">
+            <InlineTextEdit
+              value={details.name ?? folder}
+              displayValue={details.name || "未知"}
+              fieldLabel="世界名称"
+              buttonLabel="重命名"
+              actionLabel="重命名世界"
+              disabled={saving}
+              onSave={(value) => save({ field: "name", value })}
+            />
+          </dd>
+          <dt>游戏版本</dt>
+          <dd>{version}</dd>
+          <dt>数据版本</dt>
+          <dd>{details.dataVersion ?? -1}</dd>
+          <SaveSelect
+            label="默认游戏模式"
+            value={String(details.gameMode)}
+            options={gameModes}
+            unknownLabel="未知"
             disabled={saving}
-            onSave={(value) => save({ field: "name", value })}
+            onChange={(value) => changeSetting({ field: "gameMode", value: Number(value) })}
           />
-        </dd>
-        <dt>游戏版本</dt>
-        <dd>{version}</dd>
-        <dt>数据版本</dt>
-        <dd>{details.dataVersion ?? -1}</dd>
-        <SaveSelect
-          label="默认游戏模式"
-          value={String(details.gameMode)}
-          options={gameModes}
-          unknownLabel="未知"
-          disabled={saving}
-          onChange={(value) => changeSetting({ field: "gameMode", value: Number(value) })}
-        />
-        <SaveSelect
-          label="难度"
-          value={details.difficulty}
-          options={difficultyOptions}
-          disabled={saving}
-          onChange={(value) => changeSetting({ field: "difficulty", value })}
-        />
-        <SaveSelect
-          label="极限模式"
-          value={String(details.hardcore)}
-          options={onOffOptions}
-          disabled={saving}
-          onChange={(value) => changeSetting({ field: "hardcore", value: value === "true" })}
-        />
-        <SaveSelect
-          label="难度锁定"
-          value={String(details.difficultyLocked)}
-          options={yesNoOptions}
-          disabled={saving}
-          onChange={(value) => changeSetting({ field: "difficultyLocked", value: value === "true" })}
-        />
-        <SaveSelect
-          label="允许命令"
-          value={String(details.allowCommands)}
-          options={yesNoOptions}
-          disabled={saving}
-          onChange={(value) => changeSetting({ field: "allowCommands", value: value === "true" })}
-        />
-        <dt>出生点维度</dt>
-        <dd>{details.spawn.dimension}</dd>
-        <dt>出生点坐标</dt>
-        <dd>{details.spawn.pos.join(", ")}</dd>
-        <dt>出生点俯仰角</dt>
-        <dd>{details.spawn.pitch}°</dd>
-        <dt>出生点偏航角</dt>
-        <dd>{details.spawn.yaw}°</dd>
-        <dt>游戏时间</dt>
-        <dd>{details.timeTicks} 刻</dd>
-        <dt>上次游玩</dt>
-        <dd>{formatTimestamp(details.lastPlayed)}</dd>
-        <dt title="WasModded">曾由修改版保存</dt>
-        <dd>{details.wasModded ? "是" : "否"}</dd>
-      </dl>
+          <SaveSelect
+            label="难度"
+            value={details.difficulty}
+            options={difficultyOptions}
+            disabled={saving}
+            onChange={(value) => changeSetting({ field: "difficulty", value })}
+          />
+          <SaveSelect
+            label="极限模式"
+            value={String(details.hardcore)}
+            options={onOffOptions}
+            disabled={saving}
+            onChange={(value) => changeSetting({ field: "hardcore", value: value === "true" })}
+          />
+          <SaveSelect
+            label="难度锁定"
+            value={String(details.difficultyLocked)}
+            options={yesNoOptions}
+            disabled={saving}
+            onChange={(value) => changeSetting({ field: "difficultyLocked", value: value === "true" })}
+          />
+          <SaveSelect
+            label="允许命令"
+            value={String(details.allowCommands)}
+            options={yesNoOptions}
+            disabled={saving}
+            onChange={(value) => changeSetting({ field: "allowCommands", value: value === "true" })}
+          />
+        </dl>
+        <dl className="save-fields">
+          <dt>出生点维度</dt>
+          <dd>{details.spawn.dimension}</dd>
+          <dt>出生点坐标</dt>
+          <dd>{details.spawn.pos.join(", ")}</dd>
+          <dt>出生点俯仰角</dt>
+          <dd>{details.spawn.pitch}°</dd>
+          <dt>出生点偏航角</dt>
+          <dd>{details.spawn.yaw}°</dd>
+          <dt>游戏时间</dt>
+          <dd>{details.timeTicks} 刻</dd>
+          <dt>上次游玩</dt>
+          <dd>{formatTimestamp(details.lastPlayed)}</dd>
+          <dt title="WasModded">曾由修改版保存</dt>
+          <dd>{details.wasModded ? "是" : "否"}</dd>
+        </dl>
+      </div>
       {saving && <p role="status">正在保存存档设置…</p>}
       {error && <p role="alert">保存失败。{error}</p>}
-      <p className="save-edit-hint">修改前请先退出游戏中的这个世界。</p>
+      <SaveMap spawnX={details.spawn.pos[0]} spawnZ={details.spawn.pos[2]} />
     </>
   );
 }
