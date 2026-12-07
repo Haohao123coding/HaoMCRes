@@ -331,6 +331,44 @@ body {
   background: rgb(0 0 0 / 78%);
 }
 
+.save-map-loading-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.save-map-tile-spinner {
+  position: absolute;
+  translate: -50% -50%;
+  display: grid;
+  place-items: center;
+  inline-size: 1.5rem;
+  block-size: 1.5rem;
+  border-radius: 50%;
+  color: #ffffff;
+  background: rgb(0 0 0 / 78%);
+}
+
+.save-map-tile-spinner::after {
+  content: "";
+  inline-size: 0.75rem;
+  block-size: 0.75rem;
+  border: 2px solid rgb(255 255 255 / 35%);
+  border-block-start-color: currentColor;
+  border-radius: 50%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .save-map-tile-spinner::after {
+    animation: save-map-spin 0.75s linear infinite;
+  }
+}
+
+@keyframes save-map-spin {
+  to { transform: rotate(1turn); }
+}
+
 .save-field-columns {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr));
