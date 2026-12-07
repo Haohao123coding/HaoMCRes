@@ -11,6 +11,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
+    sync::Arc,
 };
 
 const CHUNK_SIDE: usize = 16;
@@ -330,10 +331,14 @@ fn closest_sample(position: [i32; 3], seed: i64) -> [i32; 3] {
 fn sample_biome<'a>(
     chunks: &'a mut HashMap<(i32, i32), Option<Chunk>>,
     region: &Path,
+    origin: ((i32, i32), &'a Chunk),
     sample: [i32; 3],
 ) -> Option<&'a str> {
     let chunk_x = sample[0].div_euclid(4);
     let chunk_z = sample[2].div_euclid(4);
+    if (chunk_x, chunk_z) == origin.0 {
+        return origin.1.biome_at_sample(sample);
+    }
     chunks
         .entry((chunk_x, chunk_z))
         .or_insert_with(|| read_chunk(region, chunk_x, chunk_z))
@@ -370,30 +375,48 @@ pub fn read_map_surface(
         return None;
     }
     let surface = chunk.surface_columns();
-    let colors = textures.colors(
-        client_jar,
-        surface
-            .iter()
-            .map(|column| column.and_then(|column| column.block)),
-    );
-    let heights = surface.map(|column| column.map(|column| column.y));
     let seed = biome_seed(world, &level);
-    let mut chunks = HashMap::from([((chunk_x, chunk_z), Some(chunk))]);
-    let biomes = heights
+    let origin = ((chunk_x, chunk_z), &chunk);
+    let mut neighbors = HashMap::new();
+    let mut samples = HashMap::new();
+    let mut biome_at = |position: [i32; 3]| -> Option<Arc<str>> {
+        samples
+            .entry(position)
+            .or_insert_with(|| {
+                let direct = position.map(|coordinate| coordinate.div_euclid(4));
+                let nearest = seed.map_or(direct, |seed| closest_sample(position, seed));
+                if let Some(biome) = sample_biome(&mut neighbors, &region, origin, nearest) {
+                    return Some(biome.into());
+                }
+                sample_biome(&mut neighbors, &region, origin, direct).map(Arc::from)
+            })
+            .clone()
+    };
+    let columns = surface
         .into_iter()
         .enumerate()
-        .map(|(column, height)| {
-            let y = height?;
+        .map(|(column, surface)| {
+            let surface = surface?;
             let x = chunk_x * 16 + (column % CHUNK_SIDE) as i32;
             let z = chunk_z * 16 + (column / CHUNK_SIDE) as i32;
-            let direct = [x.div_euclid(4), y.div_euclid(4), z.div_euclid(4)];
-            let nearest = seed.map_or(direct, |seed| closest_sample([x, y, z], seed));
-            if let Some(biome) = sample_biome(&mut chunks, &region, nearest) {
-                return Some(biome.to_owned());
-            }
-            sample_biome(&mut chunks, &region, direct).map(str::to_owned)
+            Some((surface.block, [x, surface.y, z]))
+        })
+        .collect::<Vec<_>>();
+    let biomes = columns
+        .iter()
+        .map(|column| {
+            let (_, position) = (*column)?;
+            biome_at(position).map(|biome| biome.to_string())
         })
         .collect();
+    let colors = textures.colors(
+        client_jar,
+        columns.into_iter().map(|column| {
+            let (block, position) = column?;
+            Some((block?, position))
+        }),
+        biome_at,
+    );
     Some(MapChunkSurface { biomes, colors })
 }
 

@@ -1,6 +1,7 @@
 mod client_jar;
 mod map_biomes;
 mod map_textures;
+mod map_tints;
 mod mods;
 mod nbt;
 mod resources;

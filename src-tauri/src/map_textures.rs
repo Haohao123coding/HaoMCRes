@@ -1,4 +1,7 @@
-use crate::map_biomes::BlockState;
+use crate::{
+    map_biomes::BlockState,
+    map_tints::{BiomeColor, BiomeDefinition, GrassModifier, Tint, multiply_rgb},
+};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
@@ -13,6 +16,7 @@ use zip::ZipArchive;
 const MAX_ASSET_SIZE: u64 = 16 * 1024 * 1024;
 const MAX_REFERENCE_DEPTH: usize = 32;
 const FULL_TEXTURE: [f64; 4] = [0.0, 0.0, 16.0, 16.0];
+const SWAMP_NOISE_DATA_VERSION: i32 = 5023; // Java Edition 26.3
 
 #[derive(Default)]
 pub struct MapTextures(Mutex<Option<TextureArchive>>);
@@ -21,7 +25,8 @@ impl MapTextures {
     pub fn colors<'a>(
         &self,
         path: Option<&Path>,
-        blocks: impl Iterator<Item = Option<&'a BlockState>>,
+        blocks: impl Iterator<Item = Option<(&'a BlockState, [i32; 3])>>,
+        mut biome_at: impl FnMut([i32; 3]) -> Option<Arc<str>>,
     ) -> Vec<Option<u32>> {
         let Some(path) = path else {
             return blocks.map(|_| None).collect();
@@ -35,7 +40,41 @@ impl MapTextures {
         let Some(archive) = archive.as_mut() else {
             return blocks.map(|_| None).collect();
         };
-        blocks.map(|block| archive.color(block?)).collect()
+        blocks
+            .map(|block| {
+                let (block, [x, y, z]) = block?;
+                let material = archive.material(block)?;
+                let color = match material.tint {
+                    Some(Tint::Fixed(tint)) => multiply_rgb(material.color, tint),
+                    Some(tint) => {
+                        let mut channels = [0; 3];
+                        let mut samples = 0;
+                        // Average nearby biome colors at the same elevation as the displayed block.
+                        for dz in -1..=1 {
+                            for dx in -1..=1 {
+                                if let Some(biome) = biome_at([x + dx, y, z + dz]) {
+                                    let color = archive.biome_tint(&biome, tint, x + dx, z + dz);
+                                    for (channel, shift) in channels.iter_mut().zip([16, 8, 0]) {
+                                        *channel += (color >> shift) & 0xff;
+                                    }
+                                    samples += 1;
+                                }
+                            }
+                        }
+                        let tint = if samples == 0 {
+                            archive.biome_tint("minecraft:plains", tint, x, z)
+                        } else {
+                            (channels[0] / samples) << 16
+                                | (channels[1] / samples) << 8
+                                | (channels[2] / samples)
+                        };
+                        multiply_rgb(material.color, tint)
+                    }
+                    None => material.color,
+                };
+                Some(color)
+            })
+            .collect()
     }
 }
 
@@ -45,19 +84,47 @@ struct TextureArchive {
     states: HashMap<String, Option<Arc<StateDefinition>>>,
     models: HashMap<String, Option<Arc<Model>>>,
     textures: HashMap<String, Option<Texture>>,
-    colors: HashMap<BlockState, Option<u32>>,
+    materials: HashMap<BlockState, Option<Material>>,
+    biome_palettes: HashMap<Arc<str>, BiomePalette>,
+    modern_swamp_noise: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Material {
+    color: u32,
+    tint: Option<Tint>,
+}
+
+#[derive(Clone, Copy)]
+struct BiomePalette {
+    grass: u32,
+    foliage: u32,
+    dry_foliage: u32,
+    water: u32,
+    grass_modifier: GrassModifier,
+}
+
+#[derive(Deserialize)]
+struct JarVersion {
+    world_version: i32,
 }
 
 impl TextureArchive {
     fn open(path: &Path) -> Option<Self> {
-        Some(Self {
+        let mut archive = Self {
             path: path.to_path_buf(),
             jar: ZipArchive::new(File::open(path).ok()?).ok()?,
             states: HashMap::new(),
             models: HashMap::new(),
             textures: HashMap::new(),
-            colors: HashMap::new(),
-        })
+            materials: HashMap::new(),
+            biome_palettes: HashMap::new(),
+            modern_swamp_noise: false,
+        };
+        archive.modern_swamp_noise = archive
+            .json::<JarVersion>("version.json")
+            .is_some_and(|version| version.world_version >= SWAMP_NOISE_DATA_VERSION);
+        Some(archive)
     }
 
     fn json<T: DeserializeOwned>(&mut self, path: &str) -> Option<T> {
@@ -116,24 +183,84 @@ impl TextureArchive {
         Texture::read(file, animation)
     }
 
-    fn sample(&mut self, id: &str, uv: [f64; 4]) -> Option<u32> {
+    fn texture(&mut self, id: &str) -> Option<&Texture> {
         if !self.textures.contains_key(id) {
             let texture = self.read_texture(id);
             self.textures.insert(id.to_owned(), texture);
         }
-        self.textures.get(id)?.as_ref()?.mean_color(uv)
+        self.textures.get(id)?.as_ref()
     }
 
-    fn color(&mut self, block: &BlockState) -> Option<u32> {
-        if let Some(color) = self.colors.get(block) {
-            return *color;
+    fn palette(&mut self, biome: &str) -> BiomePalette {
+        if let Some(palette) = self.biome_palettes.get(biome) {
+            return *palette;
         }
-        let color = self.color_from_model(block);
-        self.colors.insert(block.clone(), color);
-        color
+        let (namespace, path) = resource_id(biome);
+        let definition: BiomeDefinition = self
+            .json(&format!("data/{namespace}/worldgen/biome/{path}.json"))
+            .unwrap_or_default();
+        let temperature = f64::from(definition.temperature.clamp(0.0, 1.0));
+        let humidity = f64::from(definition.downfall.clamp(0.0, 1.0)) * temperature;
+        let x = ((1.0 - temperature) * 255.0) as usize;
+        let y = ((1.0 - humidity) * 255.0) as usize;
+        let mut lookup = |id: &str, override_color: Option<BiomeColor>, fallback| {
+            override_color
+                .and_then(|color| color.rgb())
+                .or_else(|| self.texture(id)?.pixel_rgb(x, y))
+                .unwrap_or(fallback)
+        };
+        let palette = BiomePalette {
+            grass: lookup(
+                "minecraft:colormap/grass",
+                definition.effects.grass_color,
+                0x91bd59,
+            ),
+            foliage: lookup(
+                "minecraft:colormap/foliage",
+                definition.effects.foliage_color,
+                0x48b518,
+            ),
+            dry_foliage: lookup(
+                "minecraft:colormap/dry_foliage",
+                definition.effects.dry_foliage_color,
+                0x5c3c32,
+            ),
+            water: definition
+                .effects
+                .water_color
+                .and_then(|color| color.rgb())
+                .unwrap_or(0x3f76e4),
+            grass_modifier: definition.effects.grass_color_modifier,
+        };
+        self.biome_palettes.insert(biome.into(), palette);
+        palette
     }
 
-    fn color_from_model(&mut self, block: &BlockState) -> Option<u32> {
+    fn biome_tint(&mut self, biome: &str, tint: Tint, x: i32, z: i32) -> u32 {
+        let palette = self.palette(biome);
+        match tint {
+            Tint::Grass => {
+                palette
+                    .grass_modifier
+                    .apply(palette.grass, x, z, self.modern_swamp_noise)
+            }
+            Tint::Foliage => palette.foliage,
+            Tint::DryFoliage => palette.dry_foliage,
+            Tint::Water => palette.water,
+            Tint::Fixed(color) => color,
+        }
+    }
+
+    fn material(&mut self, block: &BlockState) -> Option<Material> {
+        if let Some(material) = self.materials.get(block) {
+            return *material;
+        }
+        let material = self.material_from_model(block);
+        self.materials.insert(block.clone(), material);
+        material
+    }
+
+    fn material_from_model(&mut self, block: &BlockState) -> Option<Material> {
         let (namespace, path) = resource_id(block.name());
         let direct = format!("{namespace}:block/{path}");
         let definition = self.state_definition(block.name());
@@ -155,7 +282,16 @@ impl TextureArchive {
                 continue;
             };
             if let Some(texture) = model.texture("#particle") {
-                particles.push(texture.to_owned());
+                let tint_index = model
+                    .elements
+                    .iter()
+                    .flat_map(|element| element.faces.values())
+                    .find_map(|face| {
+                        (model.texture(&face.texture) == Some(texture))
+                            .then_some(face.tint_index)
+                            .flatten()
+                    });
+                particles.push((texture.to_owned(), tint_index));
             }
             let angle = -f64::from(application.x).to_radians();
             for element in model.elements.iter() {
@@ -168,21 +304,29 @@ impl TextureArchive {
                             projected,
                             texture.to_owned(),
                             face.uv.unwrap_or_else(|| element.default_uv(direction)),
+                            face.tint_index,
                         ));
                     }
                 }
             }
         }
         faces.sort_by(|left, right| right.0.total_cmp(&left.0));
+        let mut sample = |texture: &str, uv, index| {
+            let color = self.texture(texture)?.mean_color(uv)?;
+            Some(Material {
+                color,
+                tint: Tint::for_face(block.name(), index),
+            })
+        };
         faces
             .into_iter()
-            .find_map(|(_, texture, uv)| self.sample(&texture, uv))
+            .find_map(|(_, texture, uv, index)| sample(&texture, uv, index))
             .or_else(|| {
                 particles
                     .into_iter()
-                    .find_map(|texture| self.sample(&texture, FULL_TEXTURE))
+                    .find_map(|(texture, index)| sample(&texture, FULL_TEXTURE, index))
             })
-            .or_else(|| self.sample(&direct, FULL_TEXTURE))
+            .or_else(|| sample(&direct, FULL_TEXTURE, None))
     }
 }
 
@@ -364,6 +508,8 @@ struct ElementRotation {
 struct Face {
     texture: String,
     uv: Option<[f64; 4]>,
+    #[serde(rename = "tintindex")]
+    tint_index: Option<i32>,
 }
 
 impl Element {
@@ -423,6 +569,14 @@ struct Texture {
 }
 
 impl Texture {
+    fn pixel_rgb(&self, x: usize, y: usize) -> Option<u32> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let [r, g, b, _] = self.pixels[y * self.width + x];
+        Some(u32::from_be_bytes([0, r, g, b]))
+    }
+
     fn read(file: impl Read, animation: Option<Animation>) -> Option<Self> {
         let mut encoded = Vec::new();
         file.take(MAX_ASSET_SIZE + 1)
@@ -602,24 +756,88 @@ mod tests {
         jar.finish().unwrap();
 
         let mut reader = TextureArchive::open(&path).unwrap();
+        let mut color = |block: &BlockState| reader.material(block).map(|material| material.color);
         assert_eq!(
-            reader.color(&BlockState::Identifier("minecraft:log".into())),
+            color(&BlockState::Identifier("minecraft:log".into())),
             Some(0xff0000)
         );
         assert_eq!(
-            reader.color(&BlockState::WithProperties {
+            color(&BlockState::WithProperties {
                 name: "minecraft:log".into(),
                 properties: BTreeMap::from([("axis".into(), "x".into())]),
             }),
             Some(0x00ff00)
         );
         assert_eq!(
-            reader.color(&BlockState::Identifier("minecraft:fluid".into())),
+            color(&BlockState::Identifier("minecraft:fluid".into())),
             Some(0x0000ff)
         );
         assert_eq!(
-            reader.color(&BlockState::Identifier("minecraft:missing".into())),
+            color(&BlockState::Identifier("minecraft:missing".into())),
             None
+        );
+    }
+
+    #[test]
+    fn applies_tint_only_to_tagged_faces_and_blends_their_biome_colors() {
+        let game = tempfile::tempdir().unwrap();
+        let path = game.path().join("client.jar");
+        let mut jar = zip::ZipWriter::new(File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (path, content) in [
+            (
+                "assets/minecraft/models/block/grass_block.json",
+                r#"{"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"block/white","tintindex":0}}}]}"#,
+            ),
+            (
+                "assets/minecraft/models/block/stone.json",
+                r#"{"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"block/white"}}}]}"#,
+            ),
+            (
+                "data/minecraft/worldgen/biome/plains.json",
+                r##"{"temperature":0.8,"downfall":0.4,"effects":{"grass_color":"#88cc44"}}"##,
+            ),
+            (
+                "data/minecraft/worldgen/biome/badlands.json",
+                r#"{"temperature":2.0,"downfall":0.0,"effects":{"grass_color":9465920}}"#,
+            ),
+        ] {
+            jar.start_file(path, options).unwrap();
+            jar.write_all(content.as_bytes()).unwrap();
+        }
+        jar.start_file("assets/minecraft/textures/block/white.png", options)
+            .unwrap();
+        jar.write_all(&png_pixels(1, 1, &[255, 255, 255, 255]))
+            .unwrap();
+        jar.finish().unwrap();
+
+        let grass = BlockState::Identifier("minecraft:grass_block".into());
+        let stone = BlockState::Identifier("minecraft:stone".into());
+        let colors = MapTextures::default().colors(
+            Some(&path),
+            [
+                Some((&grass, [-2, 64, 0])),
+                Some((&grass, [-1, 64, 0])),
+                Some((&grass, [1, 64, 0])),
+                Some((&stone, [1, 64, 0])),
+            ]
+            .into_iter(),
+            |[x, _, _]| {
+                Some(if x < 0 {
+                    "minecraft:plains".into()
+                } else {
+                    "minecraft:badlands".into()
+                })
+            },
+        );
+        assert_eq!(
+            colors,
+            [
+                Some(0x88cc44),
+                Some(0x8aad42),
+                Some(0x907040),
+                Some(0xffffff)
+            ]
         );
     }
 }
