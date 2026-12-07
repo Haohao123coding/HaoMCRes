@@ -240,9 +240,9 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
   const dimensionOptions = new Set([...dimensions, spawnDimension, dimension]);
 
   return (
-    <details className="save-map" onToggle={(event) => onOpenChange(event.currentTarget.open)}>
+    <details className="resource-preview" onToggle={(event) => onOpenChange(event.currentTarget.open)}>
       <summary>存档地图</summary>
-      <form className="save-map-controls" onSubmit={jumpToCoordinates}>
+      <form className="resource-preview-controls" onSubmit={jumpToCoordinates}>
         <label>
           维度
           <select
@@ -282,7 +282,7 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
       </form>
       <div
         ref={preview}
-        className="save-map-preview"
+        className="resource-preview-viewport"
         role="group"
         aria-label="地图，可拖动或用方向键移动，用滚轮缩放"
         tabIndex={0}
@@ -328,7 +328,7 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
             })}
           </div>
         )}
-        <div className="save-map-position">
+        <div className="resource-preview-readout">
           <span>X: {x}　Z: {z}</span>
           {biomeName && <span>{biomeName}</span>}
           {chunk === "error" && <span>区块读取失败</span>}

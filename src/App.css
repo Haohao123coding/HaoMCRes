@@ -99,7 +99,7 @@ body {
 }
 
 .select-picker,
-.save-map > summary {
+.resource-preview > summary {
   --select-arrow-inset: 1rem;
   position: relative;
 }
@@ -109,7 +109,7 @@ body {
 }
 
 .select-picker::after,
-.save-map > summary::after {
+.resource-preview > summary::after {
   position: absolute;
   top: 50%;
   inset-inline-end: var(--select-arrow-inset);
@@ -123,7 +123,7 @@ body {
 }
 
 .select-picker:has(> select:open)::after,
-.save-map[open] > summary::after {
+.resource-preview[open] > summary::after {
   transform: translateY(-30%) rotate(225deg);
 }
 
@@ -279,13 +279,13 @@ body {
   margin-inline-start: 0.625rem;
 }
 
-.save-map {
+.resource-preview {
   margin-block-start: 1.5rem;
   border: 1px solid var(--divider-color);
   border-radius: 0.5rem;
 }
 
-.save-map > summary {
+.resource-preview > summary {
   padding: 0.875rem 2.5rem 0.875rem 1rem;
   border-radius: inherit;
   font-weight: 600;
@@ -293,11 +293,11 @@ body {
   cursor: pointer;
 }
 
-.save-map > summary:focus-visible {
+.resource-preview > summary:focus-visible {
   outline-offset: -2px;
 }
 
-.save-map-controls {
+.resource-preview-controls {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -306,56 +306,57 @@ body {
   font-size: 0.875rem;
 }
 
-.save-map-controls label {
+.resource-preview-controls label {
   display: flex;
   align-items: center;
   gap: 0.25rem;
 }
 
-.save-map-controls input,
-.save-map-controls select,
-.save-map-controls button {
+.resource-preview-controls input,
+.resource-preview-controls select,
+.resource-preview-controls button {
   padding: 0.25rem 0.5rem;
   border: 1px solid var(--divider-color);
   border-radius: 0.25rem;
   font: inherit;
 }
 
-.save-map-controls input {
+.resource-preview-controls input {
   inline-size: 7.5rem;
 }
 
-.save-map-controls select {
+.resource-preview-controls select {
   max-inline-size: min(15rem, 50vw);
   color: CanvasText;
   background: Canvas;
 }
 
-.save-map-controls button {
+.resource-preview-controls button {
   color: inherit;
   background: transparent;
   cursor: pointer;
 }
 
-.save-map-controls button:hover {
+.resource-preview-controls button:hover {
   border-color: currentColor;
 }
 
-.save-map-preview {
+.resource-preview-viewport {
+  --preview-inline-margin: 1rem;
   position: relative;
   aspect-ratio: 4 / 3;
-  margin: 0.25rem 1rem 1rem;
+  margin: 0.25rem var(--preview-inline-margin) 1rem;
   background-color: #000000;
   cursor: grab;
   touch-action: none;
   user-select: none;
 }
 
-.save-map-preview:active {
+.resource-preview-viewport:active {
   cursor: grabbing;
 }
 
-.save-map-position {
+.resource-preview-readout {
   position: absolute;
   inset-block-start: 0.375rem;
   inset-inline: 0;
@@ -369,11 +370,18 @@ body {
   pointer-events: none;
 }
 
-.save-map-position > span {
+.resource-preview-readout > span {
   padding: 0.125rem 0.375rem;
   background: rgb(0 0 0 / 78%);
 }
 
+.schematic-preview-viewport {
+  inline-size: calc(100% - 2 * var(--preview-inline-margin));
+  max-block-size: min(28rem, 55dvh);
+  background-color: #292929;
+}
+
+.schematic-preview-canvas,
 .save-map-terrain,
 .save-map-tile-status-layer {
   position: absolute;
@@ -381,6 +389,7 @@ body {
   pointer-events: none;
 }
 
+.schematic-preview-canvas,
 .save-map-terrain {
   width: 100%;
   height: 100%;

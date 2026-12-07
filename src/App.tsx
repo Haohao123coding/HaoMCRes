@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { Fragment, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import "./App.css";
 import SaveMap from "./SaveMap";
+import SchematicPreview from "./SchematicPreview";
 
 type Instance = {
   folder: string;
@@ -458,7 +459,7 @@ function SchematicInfo({ instancePath, item, onRename }: {
   const extensionStart = item.name.lastIndexOf(".");
   const extension = item.name.slice(extensionStart);
   const metadata = details?.metadata;
-  const fields = [
+  const basicFields = [
     ["相对路径", item.relativePath],
     ["文件大小", `${sizeFormat.format(details?.sizeBytes ?? item.sizeBytes)} 字节`],
     ["文件格式", extension.toLowerCase()],
@@ -477,6 +478,8 @@ function SchematicInfo({ instancePath, item, onRename }: {
       />
     )],
     ["描述", metadata?.description],
+  ] as const;
+  const specificationFields = [
     ["尺寸（X × Y × Z）", metadata?.dimensions?.join(" × ")],
     ["方块数", metadata?.totalBlocks == null ? null : sizeFormat.format(metadata.totalBlocks)],
     ["区域数", metadata?.regionCount],
@@ -498,16 +501,25 @@ function SchematicInfo({ instancePath, item, onRename }: {
           onSave={(name) => save(() => onRename(name))}
         />
       </div>
-      <dl className="save-fields">
-        {fields.filter(([, value]) => value != null && value !== "").map(([label, value]) => (
-          <Fragment key={label}>
-            <dt>{label}</dt>
-            <dd>{value}</dd>
-          </Fragment>
-        ))}
-      </dl>
+      <div className="save-field-columns">
+        {[basicFields, specificationFields].map((fields) => {
+          const visibleFields = fields.filter(([, value]) => value != null && value !== "");
+          if (visibleFields.length === 0) return null;
+          return (
+            <dl className="save-fields" key={fields[0][0]}>
+              {visibleFields.map(([label, value]) => (
+                <Fragment key={label}>
+                  <dt>{label}</dt>
+                  <dd>{value}</dd>
+                </Fragment>
+              ))}
+            </dl>
+          );
+        })}
+      </div>
       {details === undefined ? <p role="status">正在读取投影信息…</p> : null}
       {details === null ? <p role="alert">无法读取投影详情。</p> : null}
+      {details && <SchematicPreview dimensions={metadata?.dimensions ?? null} />}
     </>
   );
 }
