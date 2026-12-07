@@ -45,7 +45,7 @@ export default function SaveMapTerrain({ width, height, blockSize, worldX, world
 
       let image = images.get(surface);
       if (image === undefined) {
-        if (surface.colors.every((color) => color === null)) {
+        if (!surface.water && surface.colors.every((color) => color === null)) {
           images.set(surface, null);
           continue;
         }
@@ -56,15 +56,35 @@ export default function SaveMapTerrain({ width, height, blockSize, worldX, world
         if (!tileContext) continue;
         const pixels = tileContext.createImageData(sampleSide, sampleSide);
         surface.colors.forEach((color, column) => {
-          if (color === null) return;
+          const water = surface.water?.[column];
+          if (color === null && !water) return;
           const offset = column * 4;
           const brightness = slopeMode === 0 ? 1 : terrainBrightness(
             surface.northHeightDeltas[column],
             slopeMode === 2 ? surface.northwestHeightDeltas[column] : undefined,
           );
-          pixels.data[offset] = (color >> 16) * brightness;
-          pixels.data[offset + 1] = ((color >> 8) & 0xff) * brightness;
-          pixels.data[offset + 2] = (color & 0xff) * brightness;
+          const transmission = water && color !== null ? 0.84 ** (water.depth - 1) : 0;
+          const groundWeight = water ? 0.42 * transmission : 1;
+          const waterBrightness = 0.58 + 0.24 * transmission;
+          const groundColor = color ?? 0;
+          const waterColor = water?.color ?? 0;
+          const plant = water?.plant;
+          const plantWeight = plant ? 0.45 * 0.96 ** (plant.depth - 1) : 0;
+          // Light fades with depth faster than the plant's outline does.
+          const plantBrightness = plant ? 0.46 + 0.89 * 0.88 ** (plant.depth - 1) : 1;
+          const plantColor = plant?.color ?? 0;
+          for (let channel = 0; channel < 3; channel++) {
+            const shift = (2 - channel) * 8;
+            const ground = ((groundColor >> shift) & 0xff) * brightness;
+            const tint = (waterColor >> shift) & 0xff;
+            // Filter the shaded floor through the water so shallow terrain stays water-colored.
+            const filteredGround = Math.min(ground, 255) * (water ? 0.5 + tint / 510 : 1);
+            const surfaceColor = filteredGround * groundWeight
+              + tint * waterBrightness * (1 - groundWeight);
+            const litPlant = Math.min(((plantColor >> shift) & 0xff) * plantBrightness, 255);
+            const filteredPlant = litPlant * (0.5 + tint / 510);
+            pixels.data[offset + channel] = surfaceColor * (1 - plantWeight) + filteredPlant * plantWeight;
+          }
           pixels.data[offset + 3] = 255;
         });
         tileContext.putImageData(pixels, 0, 0);

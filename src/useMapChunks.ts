@@ -7,6 +7,7 @@ export type MapChunkSurface = {
   colors: (number | null)[];
   northHeightDeltas: number[];
   northwestHeightDeltas: number[];
+  water?: ({ color: number; depth: number; plant?: { color: number; depth: number } } | null)[];
 };
 export type MapChunkResult = MapChunkSurface | null | "error";
 type MapChunkResponse = { Ok: MapChunkSurface | null } | { Err: string };

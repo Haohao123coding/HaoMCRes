@@ -21,60 +21,58 @@ const SWAMP_NOISE_DATA_VERSION: i32 = 5023; // Java Edition 26.3
 #[derive(Default)]
 pub struct MapTextures(Mutex<Option<TextureArchive>>);
 
+#[derive(Clone, Copy)]
+pub struct ColorSample<'a> {
+    pub block: Option<&'a BlockState>,
+    pub position: [i32; 3],
+    pub water_y: Option<i32>,
+    pub aquatic_plant: Option<(&'a BlockState, i32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaterColors {
+    pub tint: u32,
+    pub plant: Option<u32>,
+}
+
 impl MapTextures {
     pub fn colors<'a>(
         &self,
         path: Option<&Path>,
-        blocks: impl Iterator<Item = Option<(&'a BlockState, [i32; 3])>>,
+        samples: impl ExactSizeIterator<Item = Option<ColorSample<'a>>>,
         mut biome_at: impl FnMut([i32; 3]) -> Option<Arc<str>>,
-    ) -> Vec<Option<u32>> {
+    ) -> (Vec<Option<u32>>, Vec<Option<WaterColors>>) {
+        let empty = || (vec![None; samples.len()], vec![None; samples.len()]);
         let Some(path) = path else {
-            return blocks.map(|_| None).collect();
+            return empty();
         };
         let Ok(mut archive) = self.0.lock() else {
-            return blocks.map(|_| None).collect();
+            return empty();
         };
         if archive.as_ref().is_none_or(|archive| archive.path != path) {
             *archive = TextureArchive::open(path);
         }
         let Some(archive) = archive.as_mut() else {
-            return blocks.map(|_| None).collect();
+            return empty();
         };
-        blocks
-            .map(|block| {
-                let (block, [x, y, z]) = block?;
-                let material = archive.material(block)?;
-                let color = match material.tint {
-                    Some(Tint::Fixed(tint)) => multiply_rgb(material.color, tint),
-                    Some(tint) => {
-                        let mut channels = [0; 3];
-                        let mut samples = 0;
-                        // Average nearby biome colors at the same elevation as the displayed block.
-                        for dz in -1..=1 {
-                            for dx in -1..=1 {
-                                if let Some(biome) = biome_at([x + dx, y, z + dz]) {
-                                    let color = archive.biome_tint(&biome, tint, x + dx, z + dz);
-                                    for (channel, shift) in channels.iter_mut().zip([16, 8, 0]) {
-                                        *channel += (color >> shift) & 0xff;
-                                    }
-                                    samples += 1;
-                                }
-                            }
-                        }
-                        let tint = if samples == 0 {
-                            archive.biome_tint("minecraft:plains", tint, x, z)
-                        } else {
-                            (channels[0] / samples) << 16
-                                | (channels[1] / samples) << 8
-                                | (channels[2] / samples)
-                        };
-                        multiply_rgb(material.color, tint)
-                    }
-                    None => material.color,
+        samples
+            .map(|sample| {
+                let Some(sample) = sample else {
+                    return (None, None);
                 };
-                Some(color)
+                let base = sample
+                    .block
+                    .and_then(|block| archive.block_color(block, sample.position, &mut biome_at));
+                let [x, _, z] = sample.position;
+                let water = sample.water_y.map(|y| WaterColors {
+                    tint: archive.blended_tint(Tint::Water, [x, y, z], &mut biome_at),
+                    plant: sample.aquatic_plant.and_then(|(block, y)| {
+                        archive.block_color(block, [x, y, z], &mut biome_at)
+                    }),
+                });
+                (base, water)
             })
-            .collect()
+            .unzip()
     }
 }
 
@@ -251,11 +249,56 @@ impl TextureArchive {
         }
     }
 
+    fn blended_tint(
+        &mut self,
+        tint: Tint,
+        [x, y, z]: [i32; 3],
+        biome_at: &mut impl FnMut([i32; 3]) -> Option<Arc<str>>,
+    ) -> u32 {
+        let mut channels = [0; 3];
+        let mut samples = 0;
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(biome) = biome_at([x + dx, y, z + dz]) {
+                    let color = self.biome_tint(&biome, tint, x + dx, z + dz);
+                    for (channel, shift) in channels.iter_mut().zip([16, 8, 0]) {
+                        *channel += (color >> shift) & 0xff;
+                    }
+                    samples += 1;
+                }
+            }
+        }
+        if samples == 0 {
+            self.biome_tint("minecraft:plains", tint, x, z)
+        } else {
+            (channels[0] / samples) << 16 | (channels[1] / samples) << 8 | (channels[2] / samples)
+        }
+    }
+
+    fn block_color(
+        &mut self,
+        block: &BlockState,
+        position: [i32; 3],
+        biome_at: &mut impl FnMut([i32; 3]) -> Option<Arc<str>>,
+    ) -> Option<u32> {
+        let material = self.material(block)?;
+        Some(match material.tint {
+            Some(Tint::Fixed(tint)) => multiply_rgb(material.color, tint),
+            Some(tint) => multiply_rgb(material.color, self.blended_tint(tint, position, biome_at)),
+            None => material.color,
+        })
+    }
+
     fn material(&mut self, block: &BlockState) -> Option<Material> {
         if let Some(material) = self.materials.get(block) {
             return *material;
         }
-        let material = self.material_from_model(block);
+        let material = self.material_from_model(block).or_else(|| {
+            block.is_aquatic_plant().then_some(Material {
+                color: 0x4a672c,
+                tint: None,
+            })
+        });
         self.materials.insert(block.clone(), material);
         material
     }
@@ -423,7 +466,7 @@ fn default_value(key: &str, value: &str) -> bool {
         "false" | "0" | "none" | "single" | "bottom" | "lower" | "straight"
     ) || matches!(
         (key, value),
-        ("axis", "y") | ("facing", "north") | ("face", "wall")
+        ("axis", "y") | ("facing", "north") | ("face", "wall") | ("segment_amount", "1")
     )
 }
 
@@ -779,6 +822,33 @@ mod tests {
     }
 
     #[test]
+    fn selects_leaf_litter_models_with_omitted_or_explicit_properties() {
+        let definition: StateDefinition = serde_json::from_str(
+            r#"{"multipart":[
+                {"when":{"facing":"north","segment_amount":"1"},"apply":{"model":"block/leaf_litter_1"}},
+                {"when":{"facing":"east","segment_amount":"3"},"apply":{"model":"block/leaf_litter_3","y":90}}
+            ]}"#,
+        )
+        .unwrap();
+        let default = BlockState::Identifier("minecraft:leaf_litter".into());
+        let explicit = BlockState::WithProperties {
+            name: "minecraft:leaf_litter".into(),
+            properties: BTreeMap::from([
+                ("facing".into(), "east".into()),
+                ("segment_amount".into(), "3".into()),
+            ]),
+        };
+        for (state, model) in [
+            (default, "block/leaf_litter_1"),
+            (explicit, "block/leaf_litter_3"),
+        ] {
+            let models = definition.models(&state);
+            assert_eq!(models.len(), 1);
+            assert_eq!(models[0].model, model);
+        }
+    }
+
+    #[test]
     fn applies_tint_only_to_tagged_faces_and_blends_their_biome_colors() {
         let game = tempfile::tempdir().unwrap();
         let path = game.path().join("client.jar");
@@ -795,11 +865,11 @@ mod tests {
             ),
             (
                 "data/minecraft/worldgen/biome/plains.json",
-                r##"{"temperature":0.8,"downfall":0.4,"effects":{"grass_color":"#88cc44"}}"##,
+                r##"{"temperature":0.8,"downfall":0.4,"effects":{"grass_color":"#88cc44","water_color":"#204060"}}"##,
             ),
             (
                 "data/minecraft/worldgen/biome/badlands.json",
-                r#"{"temperature":2.0,"downfall":0.0,"effects":{"grass_color":9465920}}"#,
+                r##"{"temperature":2.0,"downfall":0.0,"effects":{"grass_color":9465920,"water_color":"#8080c0"}}"##,
             ),
         ] {
             jar.start_file(path, options).unwrap();
@@ -809,21 +879,37 @@ mod tests {
             .unwrap();
         jar.write_all(&png_pixels(1, 1, &[255, 255, 255, 255]))
             .unwrap();
+        jar.start_file("assets/minecraft/textures/block/seagrass.png", options)
+            .unwrap();
+        jar.write_all(&png_pixels(1, 1, &[55, 125, 45, 255]))
+            .unwrap();
         jar.finish().unwrap();
 
         let grass = BlockState::Identifier("minecraft:grass_block".into());
         let stone = BlockState::Identifier("minecraft:stone".into());
-        let colors = MapTextures::default().colors(
+        let seagrass = BlockState::Identifier("minecraft:seagrass".into());
+        let kelp = BlockState::Identifier("minecraft:kelp".into());
+        let (colors, water_colors) = MapTextures::default().colors(
             Some(&path),
             [
-                Some((&grass, [-2, 64, 0])),
-                Some((&grass, [-1, 64, 0])),
-                Some((&grass, [1, 64, 0])),
-                Some((&stone, [1, 64, 0])),
+                (Some(&grass), [-2, 64, 0], None, None),
+                (Some(&grass), [-1, 64, 0], None, None),
+                (Some(&grass), [1, 64, 0], None, None),
+                (Some(&stone), [1, 64, 0], None, None),
+                (Some(&grass), [-2, 63, 0], Some(65), Some((&seagrass, 64))),
+                (None, [-1, 63, 0], Some(64), Some((&kelp, 63))),
             ]
-            .into_iter(),
-            |[x, _, _]| {
-                Some(if x < 0 {
+            .into_iter()
+            .map(|(block, position, water_y, aquatic_plant)| {
+                Some(ColorSample {
+                    block,
+                    position,
+                    water_y,
+                    aquatic_plant,
+                })
+            }),
+            |[x, y, _]| {
+                Some(if x < 0 && y != 65 {
                     "minecraft:plains".into()
                 } else {
                     "minecraft:badlands".into()
@@ -836,7 +922,26 @@ mod tests {
                 Some(0x88cc44),
                 Some(0x8aad42),
                 Some(0x907040),
-                Some(0xffffff)
+                Some(0xffffff),
+                Some(0x88cc44),
+                None,
+            ]
+        );
+        assert_eq!(
+            water_colors,
+            [
+                None,
+                None,
+                None,
+                None,
+                Some(WaterColors {
+                    tint: 0x8080c0,
+                    plant: Some(0x377d2d)
+                }),
+                Some(WaterColors {
+                    tint: 0x405580,
+                    plant: Some(0x4a672c)
+                }),
             ]
         );
     }

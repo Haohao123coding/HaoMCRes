@@ -1,6 +1,6 @@
 use crate::{
     map_dimensions::region_path,
-    map_textures::MapTextures,
+    map_textures::{ColorSample, MapTextures},
     saves::{level_path, read_level_bytes},
 };
 use fastnbt::LongArray;
@@ -27,12 +27,36 @@ pub struct MapChunkSurface {
     colors: Vec<Option<u32>>,
     north_height_deltas: Vec<i8>,
     northwest_height_deltas: Vec<i8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    water: Option<Vec<Option<WaterOverlay>>>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct WaterOverlay {
+    color: u32,
+    depth: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plant: Option<PlantOverlay>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct PlantOverlay {
+    color: u32,
+    depth: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SurfaceColumn<'a> {
     y: i32,
     block: Option<&'a BlockState>,
+    water: Option<WaterColumn>,
+    aquatic_plant: Option<(&'a BlockState, i32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WaterColumn {
+    surface_y: i32,
+    depth: u16,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +109,21 @@ impl BlockState {
             Self::Identifier(_) => None,
             Self::WithProperties { properties, .. } => properties.get(key).map(String::as_str),
         }
+    }
+
+    fn is_water(&self) -> bool {
+        self.is_aquatic_plant()
+            || matches!(self.name(), "minecraft:water" | "minecraft:bubble_column")
+    }
+
+    pub(crate) fn is_aquatic_plant(&self) -> bool {
+        matches!(
+            self.name(),
+            "minecraft:kelp"
+                | "minecraft:kelp_plant"
+                | "minecraft:seagrass"
+                | "minecraft:tall_seagrass"
+        )
     }
 }
 
@@ -158,20 +197,40 @@ impl Chunk {
                     .filter(|height| *height <= (top + 1 - bottom) as usize)
                     .map(|height| bottom + height as i32 - 1);
                 let start = saved_surface.unwrap_or(top);
-                for section_y in (self.bottom_section..=start.div_euclid(16)).rev() {
+                let mut water: Option<WaterColumn> = None;
+                let mut aquatic_plant = None;
+                'column: for section_y in (self.bottom_section..=start.div_euclid(16)).rev() {
                     let Some(states) = self
                         .section(section_y)
                         .and_then(|section| section.block_states.as_ref())
                     else {
+                        if water.is_some() {
+                            break;
+                        }
                         continue;
                     };
                     let section_bottom = section_y * 16;
                     for y in (section_bottom..=start.min(section_bottom + 15)).rev() {
                         let index = (y - section_bottom) as usize * COLUMN_COUNT + column;
                         let Some(block) = states.get(index, 4) else {
+                            if water.is_some() {
+                                break 'column;
+                            }
                             continue;
                         };
-                        if !matches!(
+                        if block.is_water() {
+                            if block.is_aquatic_plant() {
+                                aquatic_plant.get_or_insert((block, y));
+                            }
+                            water
+                                .get_or_insert(WaterColumn {
+                                    surface_y: y,
+                                    depth: 0,
+                                })
+                                .depth += 1;
+                            continue;
+                        }
+                        if matches!(
                             block.name(),
                             "minecraft:air"
                                 | "minecraft:cave_air"
@@ -186,17 +245,28 @@ impl Chunk {
                                 | "minecraft:barrier"
                                 | "minecraft:structure_void"
                         ) {
-                            return Some(SurfaceColumn {
-                                y,
-                                block: Some(block),
-                            });
+                            if water.is_some() {
+                                break 'column;
+                            }
+                            continue;
                         }
+                        return Some(SurfaceColumn {
+                            y,
+                            block: Some(block),
+                            water,
+                            aquatic_plant,
+                        });
                     }
                 }
                 // Fully generated air columns can still have saved biome samples.
                 Some(SurfaceColumn {
-                    y: saved_surface.unwrap_or(bottom).max(bottom),
+                    y: water.map_or_else(
+                        || saved_surface.unwrap_or(bottom).max(bottom),
+                        |water| water.surface_y,
+                    ),
                     block: None,
+                    water,
+                    aquatic_plant,
                 })
             })
             .collect()
@@ -499,24 +569,45 @@ fn read_map_surface(
             let surface = surface?;
             let x = chunk_x * 16 + x as i32;
             let z = chunk_z * 16 + z as i32;
-            Some((surface.block, [x, surface.y, z]))
+            Some(ColorSample {
+                block: surface.block,
+                position: [x, surface.y, z],
+                water_y: surface.water.map(|water| water.surface_y),
+                aquatic_plant: surface.aquatic_plant,
+            })
         })
         .collect::<Vec<_>>();
     let biomes = columns
         .iter()
         .map(|column| {
-            let (_, position) = (*column)?;
-            biome_at(position).map(|biome| biome.to_string())
+            let column = (*column)?;
+            let [x, y, z] = column.position;
+            biome_at([x, column.water_y.unwrap_or(y), z]).map(|biome| biome.to_string())
         })
         .collect();
-    let colors = textures.colors(
-        client_jar,
-        columns.into_iter().map(|column| {
-            let (block, position) = column?;
-            Some((block?, position))
-        }),
-        biome_at,
-    );
+    let (colors, water_colors) = textures.colors(client_jar, columns.into_iter(), biome_at);
+    let water = water_colors.iter().any(Option::is_some).then(|| {
+        water_colors
+            .into_iter()
+            .zip(&surface)
+            .map(|(colors, surface)| {
+                let colors = colors?;
+                let surface = (*surface)?;
+                let water = surface.water?;
+                Some(WaterOverlay {
+                    color: colors.tint,
+                    depth: water.depth,
+                    plant: colors
+                        .plant
+                        .zip(surface.aquatic_plant)
+                        .map(|(color, (_, y))| PlantOverlay {
+                            color,
+                            depth: (water.surface_y - y + 1) as u16,
+                        }),
+                })
+            })
+            .collect()
+    });
 
     let heights: Vec<_> = surface.into_iter().map(terrain_height).collect();
     let (north_heights, northwest_heights) = if sample_step == 1 {
@@ -569,6 +660,7 @@ fn read_map_surface(
         colors,
         north_height_deltas: deltas(north_heights),
         northwest_height_deltas: deltas(northwest_heights),
+        water,
     }))
 }
 
@@ -636,12 +728,128 @@ mod tests {
             chunk.surface_columns((0..COLUMN_COUNT).map(|sample| sample_position(sample, 1))),
             [Some(SurfaceColumn {
                 y: -64,
-                block: None
+                block: None,
+                water: None,
+                aquatic_plant: None,
             }); COLUMN_COUNT]
         );
         assert_eq!(
             chunk.biome_at_sample([0, -16, 0]),
             Some("minecraft:warm_ocean")
+        );
+    }
+
+    #[test]
+    fn finds_the_floor_below_contiguous_water_and_aquatic_plants() {
+        let section = |y, blocks: &[(usize, usize, i64)]| {
+            let mut data = vec![0; 256];
+            for &(x, y, state) in blocks {
+                let index = y * COLUMN_COUNT + x;
+                data[index / 16] |= state << ((index % 16) * 4);
+            }
+            Section {
+                y,
+                block_states: Some(Palette {
+                    palette: [
+                        "minecraft:air",
+                        "minecraft:water",
+                        "minecraft:sand",
+                        "minecraft:kelp",
+                        "minecraft:bubble_column",
+                        "minecraft:seagrass",
+                        "minecraft:kelp_plant",
+                    ]
+                    .map(|name| BlockState::Identifier(name.into()))
+                    .into(),
+                    data: Some(LongArray::new(data)),
+                }),
+                biomes: None,
+            }
+        };
+        let chunk = Chunk {
+            bottom_section: 0,
+            status: None,
+            heightmaps: HashMap::new(),
+            sections: vec![
+                section(
+                    1,
+                    &[
+                        (0, 0, 1),
+                        (1, 0, 1),
+                        (2, 0, 2),
+                        (3, 0, 1),
+                        (4, 0, 1),
+                        (5, 0, 1),
+                    ],
+                ),
+                section(
+                    0,
+                    &[
+                        (0, 15, 3),
+                        (0, 14, 6),
+                        (0, 13, 2),
+                        (1, 14, 2),
+                        (2, 15, 1),
+                        (3, 15, 4),
+                        (3, 14, 5),
+                        (3, 13, 2),
+                        (4, 15, 1),
+                        (4, 14, 1),
+                        (4, 13, 1),
+                        (4, 12, 1),
+                        (4, 11, 2),
+                        (5, 15, 1),
+                        (5, 14, 1),
+                        (5, 13, 1),
+                        (5, 12, 6),
+                        (5, 11, 1),
+                        (5, 10, 2),
+                    ],
+                ),
+            ],
+        };
+        let columns = chunk.surface_columns((0..6).map(|x| (x, 0)));
+        let depths: Vec<_> = columns.iter().map(|column| column.unwrap().water).collect();
+        assert_eq!(
+            depths,
+            [
+                Some(WaterColumn {
+                    surface_y: 16,
+                    depth: 3
+                }),
+                Some(WaterColumn {
+                    surface_y: 16,
+                    depth: 1
+                }),
+                None,
+                Some(WaterColumn {
+                    surface_y: 16,
+                    depth: 3
+                }),
+                Some(WaterColumn {
+                    surface_y: 16,
+                    depth: 5
+                }),
+                Some(WaterColumn {
+                    surface_y: 16,
+                    depth: 6
+                }),
+            ]
+        );
+        assert_eq!(columns[0].unwrap().block.unwrap().name(), "minecraft:sand");
+        let plant_at = |index: usize| {
+            columns[index]
+                .unwrap()
+                .aquatic_plant
+                .map(|(block, y)| (block.name(), y))
+        };
+        assert_eq!(plant_at(0), Some(("minecraft:kelp", 15)));
+        assert_eq!(plant_at(1), None);
+        assert_eq!(plant_at(3), Some(("minecraft:seagrass", 14)));
+        assert_eq!(plant_at(5), Some(("minecraft:kelp_plant", 12)));
+        assert_eq!(
+            columns.into_iter().map(terrain_height).collect::<Vec<_>>(),
+            [Some(13), None, Some(16), Some(13), Some(11), Some(10)]
         );
     }
 
