@@ -1,4 +1,5 @@
 use crate::{
+    map_dimensions::region_path,
     map_textures::MapTextures,
     saves::{level_path, read_level_bytes},
 };
@@ -114,7 +115,9 @@ impl Chunk {
             .find(|section| i32::from(section.y) == y)
     }
 
-    fn surface_columns(&self) -> [Option<SurfaceColumn<'_>>; COLUMN_COUNT] {
+    fn surface_columns(&self, sample_step: usize) -> Vec<Option<SurfaceColumn<'_>>> {
+        let sample_side = CHUNK_SIDE / sample_step;
+        let sample_count = sample_side * sample_side;
         let Some(top_section) = self
             .sections
             .iter()
@@ -122,11 +125,11 @@ impl Chunk {
             .map(|section| i32::from(section.y))
             .max()
         else {
-            return [None; COLUMN_COUNT];
+            return vec![None; sample_count];
         };
         // Section Y is a signed byte in this format.
         if !(-128..=top_section).contains(&self.bottom_section) {
-            return [None; COLUMN_COUNT];
+            return vec![None; sample_count];
         }
         let bottom = self.bottom_section * 16;
         let top = top_section * 16 + 15;
@@ -138,53 +141,57 @@ impl Chunk {
             .or_else(|| self.heightmaps.get("minecraft:world_surface"))
             .filter(|data| data.len() == COLUMN_COUNT.div_ceil(entries_per_word));
 
-        std::array::from_fn(|column| {
-            let saved_surface = heightmap
-                .and_then(|data| packed_value(data, bits, column))
-                .filter(|height| *height <= (top + 1 - bottom) as usize)
-                .map(|height| bottom + height as i32 - 1);
-            let start = saved_surface.unwrap_or(top);
-            for section_y in (self.bottom_section..=start.div_euclid(16)).rev() {
-                let Some(states) = self
-                    .section(section_y)
-                    .and_then(|section| section.block_states.as_ref())
-                else {
-                    continue;
-                };
-                let section_bottom = section_y * 16;
-                for y in (section_bottom..=start.min(section_bottom + 15)).rev() {
-                    let index = (y - section_bottom) as usize * COLUMN_COUNT + column;
-                    let Some(block) = states.get(index, 4) else {
+        (0..sample_count)
+            .map(|sample| {
+                let (x, z) = sample_position(sample, sample_step);
+                let column = z * CHUNK_SIDE + x;
+                let saved_surface = heightmap
+                    .and_then(|data| packed_value(data, bits, column))
+                    .filter(|height| *height <= (top + 1 - bottom) as usize)
+                    .map(|height| bottom + height as i32 - 1);
+                let start = saved_surface.unwrap_or(top);
+                for section_y in (self.bottom_section..=start.div_euclid(16)).rev() {
+                    let Some(states) = self
+                        .section(section_y)
+                        .and_then(|section| section.block_states.as_ref())
+                    else {
                         continue;
                     };
-                    if !matches!(
-                        block.name(),
-                        "minecraft:air"
-                            | "minecraft:cave_air"
-                            | "minecraft:void_air"
-                            | "minecraft:short_grass"
-                            | "minecraft:tall_grass"
-                            | "minecraft:torch"
-                            | "minecraft:wall_torch"
-                            | "minecraft:glass"
-                            | "minecraft:glass_pane"
-                            | "minecraft:light"
-                            | "minecraft:barrier"
-                            | "minecraft:structure_void"
-                    ) {
-                        return Some(SurfaceColumn {
-                            y,
-                            block: Some(block),
-                        });
+                    let section_bottom = section_y * 16;
+                    for y in (section_bottom..=start.min(section_bottom + 15)).rev() {
+                        let index = (y - section_bottom) as usize * COLUMN_COUNT + column;
+                        let Some(block) = states.get(index, 4) else {
+                            continue;
+                        };
+                        if !matches!(
+                            block.name(),
+                            "minecraft:air"
+                                | "minecraft:cave_air"
+                                | "minecraft:void_air"
+                                | "minecraft:short_grass"
+                                | "minecraft:tall_grass"
+                                | "minecraft:torch"
+                                | "minecraft:wall_torch"
+                                | "minecraft:glass"
+                                | "minecraft:glass_pane"
+                                | "minecraft:light"
+                                | "minecraft:barrier"
+                                | "minecraft:structure_void"
+                        ) {
+                            return Some(SurfaceColumn {
+                                y,
+                                block: Some(block),
+                            });
+                        }
                     }
                 }
-            }
-            // Fully generated air columns can still have saved biome samples.
-            Some(SurfaceColumn {
-                y: saved_surface.unwrap_or(bottom).max(bottom),
-                block: None,
+                // Fully generated air columns can still have saved biome samples.
+                Some(SurfaceColumn {
+                    y: saved_surface.unwrap_or(bottom).max(bottom),
+                    block: None,
+                })
             })
-        })
+            .collect()
     }
 
     fn biome_at_sample(&self, [x, y, z]: [i32; 3]) -> Option<&str> {
@@ -374,11 +381,47 @@ fn sample_biome<'a>(
         .biome_at_sample(sample)
 }
 
-pub fn read_map_surface(
+fn sample_position(sample: usize, step: usize) -> (usize, usize) {
+    let side = CHUNK_SIDE / step;
+    (
+        sample % side * step + step / 2,
+        sample / side * step + step / 2,
+    )
+}
+
+pub fn read_map_surfaces(
     instance: &Path,
     save_folder: &str,
-    chunk_x: i32,
-    chunk_z: i32,
+    dimension: &str,
+    chunks: &[[i32; 2]],
+    sample_step: usize,
+    client_jar: Option<&Path>,
+    textures: &MapTextures,
+) -> io::Result<Vec<Result<Option<MapChunkSurface>, String>>> {
+    if chunks.len() > 64 || !matches!(sample_step, 1 | 2) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid map batch",
+        ));
+    }
+    let level = level_path(instance, save_folder)?;
+    let world = level.parent().unwrap();
+    let region = region_path(world, dimension)?;
+    let seed = biome_seed(world, &level);
+    Ok(chunks
+        .iter()
+        .map(|&[x, z]| {
+            read_map_surface(&region, [x, z], seed, sample_step, client_jar, textures)
+                .map_err(|error| error.to_string())
+        })
+        .collect())
+}
+
+fn read_map_surface(
+    region: &Path,
+    [chunk_x, chunk_z]: [i32; 2],
+    seed: Option<i64>,
+    sample_step: usize,
     client_jar: Option<&Path>,
     textures: &MapTextures,
 ) -> io::Result<Option<MapChunkSurface>> {
@@ -386,18 +429,7 @@ pub fn read_map_surface(
     {
         return Ok(None);
     }
-    let level = level_path(instance, save_folder)?;
-    let world = level
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid world path"))?;
-    let modern_region = world.join("dimensions/minecraft/overworld/region");
-    let region = match modern_region.metadata() {
-        Ok(metadata) if metadata.is_dir() => modern_region,
-        Ok(_) => world.join("region"),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => world.join("region"),
-        Err(error) => return Err(error),
-    };
-    let Some(chunk) = read_chunk(&region, chunk_x, chunk_z)? else {
+    let Some(chunk) = read_chunk(region, chunk_x, chunk_z)? else {
         return Ok(None);
     };
     if chunk
@@ -407,8 +439,7 @@ pub fn read_map_surface(
     {
         return Ok(None);
     }
-    let surface = chunk.surface_columns();
-    let seed = biome_seed(world, &level);
+    let surface = chunk.surface_columns(sample_step);
     let origin = ((chunk_x, chunk_z), &chunk);
     let mut neighbors = HashMap::new();
     let mut samples = HashMap::new();
@@ -418,20 +449,21 @@ pub fn read_map_surface(
             .or_insert_with(|| {
                 let direct = position.map(|coordinate| coordinate.div_euclid(4));
                 let nearest = seed.map_or(direct, |seed| closest_sample(position, seed));
-                if let Some(biome) = sample_biome(&mut neighbors, &region, origin, nearest) {
+                if let Some(biome) = sample_biome(&mut neighbors, region, origin, nearest) {
                     return Some(biome.into());
                 }
-                sample_biome(&mut neighbors, &region, origin, direct).map(Arc::from)
+                sample_biome(&mut neighbors, region, origin, direct).map(Arc::from)
             })
             .clone()
     };
     let columns = surface
         .into_iter()
         .enumerate()
-        .map(|(column, surface)| {
+        .map(|(sample, surface)| {
             let surface = surface?;
-            let x = chunk_x * 16 + (column % CHUNK_SIDE) as i32;
-            let z = chunk_z * 16 + (column / CHUNK_SIDE) as i32;
+            let (x, z) = sample_position(sample, sample_step);
+            let x = chunk_x * 16 + x as i32;
+            let z = chunk_z * 16 + z as i32;
             Some((surface.block, [x, surface.y, z]))
         })
         .collect::<Vec<_>>();
@@ -514,7 +546,7 @@ mod tests {
                 .collect(),
         };
         assert_eq!(
-            chunk.surface_columns(),
+            chunk.surface_columns(1),
             [Some(SurfaceColumn {
                 y: -64,
                 block: None
@@ -612,28 +644,53 @@ mod tests {
         fs::write(&region_file, &region_data).unwrap();
 
         let textures = MapTextures::default();
-        let map = read_map_surface(game.path(), "Example", -1, 0, None, &textures)
-            .unwrap()
-            .unwrap();
+        let map = read_map_surfaces(
+            game.path(),
+            "Example",
+            "minecraft:overworld",
+            &[[-1, 0]],
+            1,
+            None,
+            &textures,
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap()
+        .unwrap();
         let biomes = map.biomes;
         assert_eq!(biomes.len(), COLUMN_COUNT);
         assert_eq!(biomes[0].as_deref(), Some(names[0]));
         assert_eq!(biomes[4].as_deref(), Some(names[1]));
         assert_eq!(biomes[8].as_deref(), Some(names[0]));
         assert!(map.colors.iter().all(Option::is_none));
+        let overview = read_map_surfaces(
+            game.path(),
+            "Example",
+            "minecraft:overworld",
+            &[[-1, 0], [-2, 0]],
+            2,
+            None,
+            &textures,
+        )
+        .unwrap();
+        let tile = overview[0].as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(tile.colors.len(), 64);
+        assert_eq!(tile.biomes[0].as_deref(), Some(names[0]));
+        assert!(overview[1].as_ref().unwrap().is_none());
         assert_eq!(
-            read_map_surface(game.path(), "Example", -2, 0, None, &textures).unwrap(),
+            read_map_surface(&region, [-2, 0], None, 1, None, &textures).unwrap(),
             None
         );
         assert_eq!(
-            read_map_surface(game.path(), "Example", 0, 0, None, &textures).unwrap(),
+            read_map_surface(&region, [0, 0], None, 1, None, &textures).unwrap(),
             None
         );
 
         region_data.truncate(8192);
         fs::write(region_file, region_data).unwrap();
         assert_eq!(
-            read_map_surface(game.path(), "Example", -1, 0, None, &textures)
+            read_map_surface(&region, [-1, 0], None, 1, None, &textures)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::UnexpectedEof

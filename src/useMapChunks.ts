@@ -1,88 +1,128 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 export type MapChunk = { x: number; z: number; key: string };
 export type MapChunkSurface = { biomes: (string | null)[]; colors: (number | null)[] };
 export type MapChunkResult = MapChunkSurface | null | "error";
+type MapChunkResponse = { Ok: MapChunkSurface | null } | { Err: string };
 export const chunkSide = 16;
 
-const concurrentReads = 3;
-const maxCachedChunks = 1024;
+const concurrentBatches = 3;
+const detailedCacheLimit = 2048;
+const overviewCacheLimit = 16384;
+const emptyChunks: ReadonlyMap<string, MapChunkResult> = new Map();
+type ChunkLevel = {
+  cache: Map<string, MapChunkSurface>;
+  pending: Set<string>;
+};
+type ChunkScope = {
+  detailed: ChunkLevel;
+  overview: ChunkLevel;
+  unavailable: Map<string, null | "error">;
+};
+
+function retainRecentChunks<T>(cache: Map<string, T>, visibleKeys: Set<string>, limit: number) {
+  if (cache.size <= limit) return;
+  for (const key of cache.keys()) {
+    if (!visibleKeys.has(key)) cache.delete(key);
+    if (cache.size <= limit) break;
+  }
+}
 
 export function useMapChunks(
   instancePath: string,
   saveFolder: string,
+  dimension: string,
+  sampleStep: number,
   open: boolean,
   visible: MapChunk[],
   clientJarPath: string | null | undefined,
 ) {
-  const cache = useRef(new Map<string, MapChunkResult>());
-  const pending = useRef(new Map<string, Promise<MapChunkResult>>());
-  const [chunks, setChunks] = useState<ReadonlyMap<string, MapChunkResult>>(() => new Map());
+  const scope = useMemo<ChunkScope>(() => ({
+    detailed: { cache: new Map(), pending: new Set() },
+    overview: { cache: new Map(), pending: new Set() },
+    unavailable: new Map(),
+  }), [instancePath, saveFolder, dimension, clientJarPath]);
+  const inFlight = useRef(new Set<Promise<void>>());
+  const [snapshot, setSnapshot] = useState<{ scope: ChunkScope; chunks: ReadonlyMap<string, MapChunkResult> }>();
 
   useEffect(() => {
-    const cached = cache.current;
-    const requests = pending.current;
+    const { detailed, overview, unavailable } = scope;
+    const useOverview = sampleStep > 1;
+    const { cache, pending } = useOverview ? overview : detailed;
+    const batches = inFlight.current;
     if (!open) {
-      for (const [key, data] of cached) {
-        if (data === null || data === "error") cached.delete(key);
-      }
+      unavailable.clear();
       return;
     }
     if (clientJarPath === undefined) return;
 
     let active = true;
-    const timer = window.setTimeout(() => {
+    const timer = window.setTimeout(async () => {
       const visibleKeys = new Set(visible.map((chunk) => chunk.key));
-      const cacheLimit = Math.max(visible.length, maxCachedChunks);
-      for (const [key, data] of cached) {
-        if (!visibleKeys.has(key) && (data === null || data === "error" || cached.size > cacheLimit)) {
-          cached.delete(key);
+      for (const entries of [detailed.cache, overview.cache]) {
+        for (const { key } of visible) {
+          const surface = entries.get(key);
+          if (!surface) continue;
+          entries.delete(key);
+          entries.set(key, surface);
         }
       }
-      const queue = visible.filter((chunk) => !cached.has(chunk.key));
-      setChunks(new Map(cached));
+      const queue = visible.filter(({ key }) =>
+        !cache.has(key) && !pending.has(key) && !unavailable.has(key)
+        && (!useOverview || (!detailed.cache.has(key) && !detailed.pending.has(key)))
+      );
+      const batchSize = sampleStep === 1 ? 16 : 48;
       let next = 0;
 
-      async function loadVisibleChunks() {
-        while (active && next < queue.length) {
-          if (requests.size >= concurrentReads) {
-            await Promise.race(requests.values());
-            continue;
-          }
-
-          const chunk = queue[next++];
-          if (cached.has(chunk.key)) {
-            setChunks(new Map(cached));
-            continue;
-          }
-          let request = requests.get(chunk.key);
-          if (!request) {
-            request = invoke<MapChunkSurface | null>("read_map_surface", {
-              instancePath,
-              saveFolder,
-              chunkX: chunk.x,
-              chunkZ: chunk.z,
-              clientJarPath,
-            }).then((data) => {
-              // Keep successful reads even if the viewport moved before they finished.
-              if (data) cached.set(chunk.key, data);
-              return data;
-            }).catch(() => "error" as const).finally(() => {
-              requests.delete(chunk.key);
-            });
-            requests.set(chunk.key, request);
-          }
-
-          const data = await request;
-          if (!active) return;
-          cached.set(chunk.key, data);
-          setChunks(new Map(cached));
-        }
+      function publish() {
+        retainRecentChunks(detailed.cache, visibleKeys, detailedCacheLimit);
+        retainRecentChunks(overview.cache, visibleKeys, overviewCacheLimit);
+        retainRecentChunks(unavailable, visibleKeys, overviewCacheLimit);
+        const chunks = new Map<string, MapChunkResult>(unavailable);
+        for (const [key, surface] of overview.cache) chunks.set(key, surface);
+        for (const [key, surface] of detailed.cache) chunks.set(key, surface);
+        setSnapshot({ scope, chunks });
       }
 
-      for (let worker = 0; worker < Math.min(concurrentReads, queue.length); worker++) {
-        void loadVisibleChunks();
+      function loadBatch(batch: MapChunk[]) {
+        for (const tile of batch) pending.add(tile.key);
+        const request = invoke<MapChunkResponse[]>("read_map_surfaces", {
+          instancePath,
+          saveFolder,
+          dimension,
+          chunks: batch.map(({ x, z }) => [x, z]),
+          sampleStep,
+          clientJarPath,
+        }).then((results) => {
+          batch.forEach(({ key }, index) => {
+            const result = results[index];
+            const surface = result && "Ok" in result ? result.Ok : "error";
+            if (surface && surface !== "error") {
+              unavailable.delete(key);
+              cache.set(key, surface);
+            } else {
+              unavailable.set(key, surface);
+            }
+          });
+        }).catch(() => {
+          for (const { key } of batch) unavailable.set(key, "error");
+        }).finally(() => {
+          batches.delete(request);
+          for (const { key } of batch) pending.delete(key);
+        });
+        batches.add(request);
+      }
+
+      publish();
+      while (active) {
+        while (batches.size < concurrentBatches && next < queue.length) {
+          loadBatch(queue.slice(next, next + batchSize));
+          next += batchSize;
+        }
+        if (batches.size === 0) break;
+        await Promise.race(batches);
+        if (active) publish();
       }
     }, 40);
 
@@ -90,7 +130,7 @@ export function useMapChunks(
       active = false;
       window.clearTimeout(timer);
     };
-  }, [instancePath, saveFolder, open, visible, clientJarPath]);
+  }, [scope, instancePath, saveFolder, dimension, sampleStep, open, visible, clientJarPath]);
 
-  return chunks;
+  return snapshot?.scope === scope ? snapshot.chunks : emptyChunks;
 }

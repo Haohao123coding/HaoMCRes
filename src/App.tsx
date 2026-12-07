@@ -311,6 +311,7 @@ function SaveInfo({ details, folder, instancePath, onEdit, showDebugInfo }: {
       <SaveMap
         spawnX={details.spawn.pos[0]}
         spawnZ={details.spawn.pos[2]}
+        spawnDimension={details.spawn.dimension}
         instancePath={instancePath}
         saveFolder={folder}
         biomeNames={clientResources?.biomeNames}

@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent } from "react";
 import SaveMapTerrain from "./SaveMapTerrain";
 import { chunkSide, type MapChunk, useMapChunks } from "./useMapChunks";
@@ -5,9 +6,14 @@ import { chunkSide, type MapChunk, useMapChunks } from "./useMapChunks";
 type MapPoint = { x: number; z: number };
 
 const initialBlockSize = 16;
-const minBlockSize = 2;
+const minBlockSize = 0.5;
 const maxBlockSize = 128;
 const coordinateLimit = 30_000_000;
+const dimensionNames = new Map([
+  ["minecraft:overworld", "主世界"],
+  ["minecraft:the_nether", "下界"],
+  ["minecraft:the_end", "末地"],
+]);
 const keyboardSteps = new Map<string, MapPoint>([
   ["ArrowLeft", { x: -1, z: 0 }],
   ["ArrowRight", { x: 1, z: 0 }],
@@ -15,9 +21,10 @@ const keyboardSteps = new Map<string, MapPoint>([
   ["ArrowDown", { x: 0, z: 1 }],
 ]);
 
-export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biomeNames, clientJarPath, open, onOpenChange }: {
+export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, saveFolder, biomeNames, clientJarPath, open, onOpenChange }: {
   spawnX: number;
   spawnZ: number;
+  spawnDimension: string;
   instancePath: string;
   saveFolder: string;
   biomeNames?: Readonly<Record<string, string>>;
@@ -25,15 +32,32 @@ export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biom
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const [{ blockSize, offset }, setView] = useState({
+  const [{ blockSize, offset, dimension }, setView] = useState({
     blockSize: initialBlockSize,
     offset: { x: 0, z: 0 },
+    dimension: spawnDimension,
   });
+  const [dimensions, setDimensions] = useState(() => [...dimensionNames.keys()]);
+  const [dimensionError, setDimensionError] = useState(false);
   const [pointer, setPointer] = useState<MapPoint | null>(null);
   const [copyStatus, setCopyStatus] = useState("");
   const [size, setSize] = useState({ width: 0, height: 0 });
   const preview = useRef<HTMLDivElement>(null);
   const drag = useRef<{ id: number; start: MapPoint; offset: MapPoint } | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+
+    let active = true;
+    void invoke<string[]>("list_map_dimensions", { instancePath, saveFolder }).then((ids) => {
+      if (!active) return;
+      setDimensions(ids);
+      setDimensionError(false);
+    }).catch(() => {
+      if (active) setDimensionError(true);
+    });
+    return () => { active = false; };
+  }, [instancePath, saveFolder, open]);
 
   useEffect(() => {
     const element = preview.current;
@@ -73,6 +97,7 @@ export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biom
 
         const scale = size / current.blockSize;
         return {
+          ...current,
           blockSize: size,
           offset: {
             x: anchor.x + (current.offset.x - anchor.x) * scale,
@@ -144,11 +169,12 @@ export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biom
     }));
   }
 
-  function centerOn(x: number, z: number) {
+  function centerOn(x: number, z: number, targetDimension = dimension) {
     setPointer(null);
     setCopyStatus("");
     setView((current) => ({
       ...current,
+      dimension: targetDimension,
       offset: {
         x: (spawnX - x) * current.blockSize,
         z: (spawnZ - z) * current.blockSize,
@@ -195,20 +221,42 @@ export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biom
     const distance = (chunk: MapChunk) => (chunk.x - centerX) ** 2 + (chunk.z - centerZ) ** 2;
     return tiles.sort((left, right) => distance(left) - distance(right));
   }, [size.width, size.height, minX, maxX, minZ, maxZ]);
-  const mapChunks = useMapChunks(instancePath, saveFolder, open, visibleChunks, clientJarPath);
+  const sampleStep = blockSize < 2 ? 2 : 1;
+  const compactTiles = chunkSide * blockSize < 24;
+  const mapChunks = useMapChunks(instancePath, saveFolder, dimension, sampleStep, open, visibleChunks, clientJarPath);
   const chunkX = Math.floor(x / chunkSide);
   const chunkZ = Math.floor(z / chunkSide);
   const chunkKey = `${chunkX},${chunkZ}`;
   const chunk = mapChunks.get(chunkKey);
   const localX = x - chunkX * chunkSide;
   const localZ = z - chunkZ * chunkSide;
-  const biome = chunk && chunk !== "error" ? chunk.biomes[localZ * chunkSide + localX] : null;
+  const surface = chunk && chunk !== "error" ? chunk : null;
+  const sampleSide = surface ? Math.sqrt(surface.biomes.length) : chunkSide;
+  const blocksPerSample = chunkSide / sampleSide;
+  const sample = Math.floor(localZ / blocksPerSample) * sampleSide + Math.floor(localX / blocksPerSample);
+  const biome = surface?.biomes[sample];
   const biomeName = biome && biomeNames ? (biomeNames[`biome.${biome.replace(/[:/]/g, ".")}`] || biome) : null;
+  const dimensionOptions = new Set([...dimensions, spawnDimension, dimension]);
 
   return (
     <details className="save-map" onToggle={(event) => onOpenChange(event.currentTarget.open)}>
       <summary>存档地图</summary>
       <form className="save-map-controls" onSubmit={jumpToCoordinates}>
+        <label>
+          维度
+          <select
+            value={dimension}
+            onChange={(event) => {
+              const target = event.currentTarget.value;
+              if (target === spawnDimension) centerOn(spawnX, spawnZ, target);
+              else centerOn(0, 0, target);
+            }}
+          >
+            {[...dimensionOptions].map((id) => (
+              <option key={id} value={id}>{dimensionNames.get(id) ?? id}</option>
+            ))}
+          </select>
+        </label>
         <label>
           X
           <input name="x" type="number" required min={-coordinateLimit} max={coordinateLimit} />
@@ -218,9 +266,10 @@ export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biom
           <input name="z" type="number" required min={-coordinateLimit} max={coordinateLimit} />
         </label>
         <button type="submit">跳转</button>
-        <button type="button" onClick={() => centerOn(spawnX, spawnZ)}>回出生点</button>
+        <button type="button" onClick={() => centerOn(spawnX, spawnZ, spawnDimension)}>回出生点</button>
         <button type="button" title="复制地图中心的 X Z 坐标" onClick={copyCoordinates}>复制坐标</button>
         <span role="status">{copyStatus}</span>
+        {dimensionError && <span role="status">无法读取存档维度列表</span>}
       </form>
       <div
         ref={preview}
@@ -248,10 +297,11 @@ export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biom
           />
         )}
         {open && (
-          <div className="save-map-tile-status-layer" aria-hidden="true">
+          <div className="save-map-tile-status-layer" data-compact={compactTiles || undefined} aria-hidden="true">
             {visibleChunks.map((tile) => {
               const result = mapChunks.get(tile.key);
               if (result !== undefined && result !== "error") return null;
+              if (compactTiles && result === undefined) return null;
 
               return (
                 <span

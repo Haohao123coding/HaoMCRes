@@ -34,11 +34,12 @@ export default function SaveMapTerrain({ width, height, blockSize, worldX, world
           images.current.set(surface, null);
           continue;
         }
+        const sampleSide = Math.sqrt(surface.colors.length);
         image = document.createElement("canvas");
-        image.width = image.height = chunkSide;
+        image.width = image.height = sampleSide;
         const tileContext = image.getContext("2d");
         if (!tileContext) continue;
-        const pixels = tileContext.createImageData(chunkSide, chunkSide);
+        const pixels = tileContext.createImageData(sampleSide, sampleSide);
         surface.colors.forEach((color, column) => {
           if (color === null) return;
           const offset = column * 4;

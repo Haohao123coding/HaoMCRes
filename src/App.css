@@ -313,6 +313,7 @@ body {
 }
 
 .save-map-controls input,
+.save-map-controls select,
 .save-map-controls button {
   padding: 0.25rem 0.5rem;
   border: 1px solid var(--divider-color);
@@ -322,6 +323,12 @@ body {
 
 .save-map-controls input {
   inline-size: 7.5rem;
+}
+
+.save-map-controls select {
+  max-inline-size: min(15rem, 50vw);
+  color: CanvasText;
+  background: Canvas;
 }
 
 .save-map-controls button {
@@ -400,6 +407,12 @@ body {
   font-size: 1.125rem;
   font-weight: 700;
   line-height: 1;
+}
+
+.save-map-tile-status-layer[data-compact] .save-map-tile-status.error {
+  inline-size: 0.5rem;
+  block-size: 0.5rem;
+  font-size: 0.625rem;
 }
 
 .save-map-tile-status.loading::after {

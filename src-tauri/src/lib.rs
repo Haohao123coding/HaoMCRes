@@ -1,5 +1,6 @@
 mod client_jar;
 mod map_biomes;
+mod map_dimensions;
 mod map_textures;
 mod map_tints;
 mod mods;
@@ -137,21 +138,36 @@ async fn read_save_client_resources(
 }
 
 #[tauri::command]
-async fn read_map_surface(
+async fn list_map_dimensions(
     instance_path: String,
     save_folder: String,
-    chunk_x: i32,
-    chunk_z: i32,
+) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        map_dimensions::list_map_dimensions(std::path::Path::new(&instance_path), &save_folder)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn read_map_surfaces(
+    instance_path: String,
+    save_folder: String,
+    dimension: String,
+    chunks: Vec<[i32; 2]>,
+    sample_step: usize,
     client_jar_path: Option<String>,
     textures: tauri::State<'_, std::sync::Arc<map_textures::MapTextures>>,
-) -> Result<Option<map_biomes::MapChunkSurface>, String> {
+) -> Result<Vec<Result<Option<map_biomes::MapChunkSurface>, String>>, String> {
     let textures = std::sync::Arc::clone(textures.inner());
     tauri::async_runtime::spawn_blocking(move || {
-        map_biomes::read_map_surface(
+        map_biomes::read_map_surfaces(
             std::path::Path::new(&instance_path),
             &save_folder,
-            chunk_x,
-            chunk_z,
+            &dimension,
+            &chunks,
+            sample_step,
             client_jar_path.as_deref().map(std::path::Path::new),
             &textures,
         )
@@ -198,7 +214,8 @@ pub fn run() {
             read_schematic_details,
             read_save_details,
             read_save_client_resources,
-            read_map_surface,
+            list_map_dimensions,
+            read_map_surfaces,
             edit_save
         ])
         .run(tauri::generate_context!())
