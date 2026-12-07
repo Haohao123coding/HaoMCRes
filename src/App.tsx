@@ -519,7 +519,7 @@ function SchematicInfo({ instancePath, item, onRename }: {
       </div>
       {details === undefined ? <p role="status">正在读取投影信息…</p> : null}
       {details === null ? <p role="alert">无法读取投影详情。</p> : null}
-      {details && <SchematicPreview dimensions={metadata?.dimensions ?? null} />}
+      {details && <SchematicPreview instancePath={instancePath} relativePath={item.relativePath} />}
     </>
   );
 }

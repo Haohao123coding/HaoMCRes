@@ -76,6 +76,22 @@ async fn read_schematic_details(
 }
 
 #[tauri::command]
+async fn read_schematic_preview(
+    instance_path: String,
+    relative_path: String,
+) -> Result<schematics::SchematicPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        schematics::read_schematic_preview(
+            std::path::Path::new(&instance_path),
+            std::path::Path::new(&relative_path),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn set_schematic_author(
     instance_path: String,
     relative_path: String,
@@ -212,6 +228,7 @@ pub fn run() {
             rename_schematic,
             set_schematic_author,
             read_schematic_details,
+            read_schematic_preview,
             read_save_details,
             read_save_client_resources,
             list_map_dimensions,

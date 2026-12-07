@@ -11,6 +11,9 @@ use std::{
     time::UNIX_EPOCH,
 };
 
+mod preview;
+pub use preview::{SchematicPreview, read_schematic_preview};
+
 const MAX_NBT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Serialize)]
