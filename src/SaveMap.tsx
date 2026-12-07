@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent } from "react";
-import SaveMapTerrain from "./SaveMapTerrain";
+import SaveMapTerrain, { type TerrainSlopeMode } from "./SaveMapTerrain";
 import { chunkSide, type MapChunk, useMapChunks } from "./useMapChunks";
 
 type MapPoint = { x: number; z: number };
@@ -39,6 +39,7 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
   });
   const [dimensions, setDimensions] = useState(() => [...dimensionNames.keys()]);
   const [dimensionError, setDimensionError] = useState(false);
+  const [slopeMode, setSlopeMode] = useState<TerrainSlopeMode>(2);
   const [pointer, setPointer] = useState<MapPoint | null>(null);
   const [copyStatus, setCopyStatus] = useState("");
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -258,6 +259,14 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
           </select>
         </label>
         <label>
+          地形坡度
+          <select value={slopeMode} onChange={(event) => setSlopeMode(Number(event.currentTarget.value) as TerrainSlopeMode)}>
+            <option value={0}>Off</option>
+            <option value={1}>2D</option>
+            <option value={2}>3D</option>
+          </select>
+        </label>
+        <label>
           X
           <input name="x" type="number" required min={-coordinateLimit} max={coordinateLimit} />
         </label>
@@ -294,6 +303,7 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
             worldZ={worldZ}
             visible={visibleChunks}
             chunks={mapChunks}
+            slopeMode={slopeMode}
           />
         )}
         {open && (

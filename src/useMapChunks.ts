@@ -2,7 +2,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 export type MapChunk = { x: number; z: number; key: string };
-export type MapChunkSurface = { biomes: (string | null)[]; colors: (number | null)[] };
+export type MapChunkSurface = {
+  biomes: (string | null)[];
+  colors: (number | null)[];
+  northHeightDeltas: number[];
+  northwestHeightDeltas: number[];
+};
 export type MapChunkResult = MapChunkSurface | null | "error";
 type MapChunkResponse = { Ok: MapChunkSurface | null } | { Err: string };
 export const chunkSide = 16;

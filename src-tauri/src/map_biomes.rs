@@ -25,6 +25,8 @@ const MAX_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
 pub struct MapChunkSurface {
     biomes: Vec<Option<String>>,
     colors: Vec<Option<u32>>,
+    north_height_deltas: Vec<i8>,
+    northwest_height_deltas: Vec<i8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -115,9 +117,16 @@ impl Chunk {
             .find(|section| i32::from(section.y) == y)
     }
 
-    fn surface_columns(&self, sample_step: usize) -> Vec<Option<SurfaceColumn<'_>>> {
-        let sample_side = CHUNK_SIDE / sample_step;
-        let sample_count = sample_side * sample_side;
+    fn is_generated(&self) -> bool {
+        self.status
+            .as_deref()
+            .is_none_or(|status| matches!(status, "full" | "minecraft:full"))
+    }
+
+    fn surface_columns(
+        &self,
+        positions: impl ExactSizeIterator<Item = (usize, usize)>,
+    ) -> Vec<Option<SurfaceColumn<'_>>> {
         let Some(top_section) = self
             .sections
             .iter()
@@ -125,11 +134,11 @@ impl Chunk {
             .map(|section| i32::from(section.y))
             .max()
         else {
-            return vec![None; sample_count];
+            return vec![None; positions.len()];
         };
         // Section Y is a signed byte in this format.
         if !(-128..=top_section).contains(&self.bottom_section) {
-            return vec![None; sample_count];
+            return vec![None; positions.len()];
         }
         let bottom = self.bottom_section * 16;
         let top = top_section * 16 + 15;
@@ -141,9 +150,8 @@ impl Chunk {
             .or_else(|| self.heightmaps.get("minecraft:world_surface"))
             .filter(|data| data.len() == COLUMN_COUNT.div_ceil(entries_per_word));
 
-        (0..sample_count)
-            .map(|sample| {
-                let (x, z) = sample_position(sample, sample_step);
+        positions
+            .map(|(x, z)| {
                 let column = z * CHUNK_SIDE + x;
                 let saved_surface = heightmap
                     .and_then(|data| packed_value(data, bits, column))
@@ -389,6 +397,36 @@ fn sample_position(sample: usize, step: usize) -> (usize, usize) {
     )
 }
 
+fn terrain_height(surface: Option<SurfaceColumn<'_>>) -> Option<i32> {
+    let surface = surface?;
+    surface.block.map(|_| surface.y)
+}
+
+fn height_delta(current: Option<i32>, neighbor: Option<i32>) -> i8 {
+    current.zip(neighbor).map_or(0, |(current, neighbor)| {
+        (current - neighbor).clamp(-128, 127) as i8
+    })
+}
+
+fn neighbor_heights(
+    neighbors: &mut HashMap<(i32, i32), Option<Chunk>>,
+    region: &Path,
+    [chunk_x, chunk_z]: [i32; 2],
+    positions: impl ExactSizeIterator<Item = (usize, usize)>,
+) -> Vec<Option<i32>> {
+    let neighbor = neighbors
+        .entry((chunk_x, chunk_z))
+        .or_insert_with(|| read_chunk(region, chunk_x, chunk_z).ok().flatten());
+    match neighbor.as_ref().filter(|chunk| chunk.is_generated()) {
+        Some(chunk) => chunk
+            .surface_columns(positions)
+            .into_iter()
+            .map(terrain_height)
+            .collect(),
+        None => vec![None; positions.len()],
+    }
+}
+
 pub fn read_map_surfaces(
     instance: &Path,
     save_folder: &str,
@@ -432,14 +470,12 @@ fn read_map_surface(
     let Some(chunk) = read_chunk(region, chunk_x, chunk_z)? else {
         return Ok(None);
     };
-    if chunk
-        .status
-        .as_deref()
-        .is_some_and(|status| !matches!(status, "full" | "minecraft:full"))
-    {
+    if !chunk.is_generated() {
         return Ok(None);
     }
-    let surface = chunk.surface_columns(sample_step);
+    let sample_count = (CHUNK_SIDE / sample_step).pow(2);
+    let positions = (0..sample_count).map(|sample| sample_position(sample, sample_step));
+    let surface = chunk.surface_columns(positions.clone());
     let origin = ((chunk_x, chunk_z), &chunk);
     let mut neighbors = HashMap::new();
     let mut samples = HashMap::new();
@@ -456,12 +492,11 @@ fn read_map_surface(
             })
             .clone()
     };
-    let columns = surface
-        .into_iter()
-        .enumerate()
-        .map(|(sample, surface)| {
+    let columns = positions
+        .clone()
+        .zip(surface.iter().copied())
+        .map(|((x, z), surface)| {
             let surface = surface?;
-            let (x, z) = sample_position(sample, sample_step);
             let x = chunk_x * 16 + x as i32;
             let z = chunk_z * 16 + z as i32;
             Some((surface.block, [x, surface.y, z]))
@@ -482,7 +517,59 @@ fn read_map_surface(
         }),
         biome_at,
     );
-    Ok(Some(MapChunkSurface { biomes, colors }))
+
+    let heights: Vec<_> = surface.into_iter().map(terrain_height).collect();
+    let (north_heights, northwest_heights) = if sample_step == 1 {
+        let mut north = neighbor_heights(
+            &mut neighbors,
+            region,
+            [chunk_x, chunk_z - 1],
+            (0..CHUNK_SIDE).map(|x| (x, CHUNK_SIDE - 1)),
+        );
+        north.extend_from_slice(&heights[..sample_count - CHUNK_SIDE]);
+
+        // At x=0, the northwest column is in the west chunk, or the northwest chunk at z=0.
+        let mut west_edge = neighbor_heights(
+            &mut neighbors,
+            region,
+            [chunk_x - 1, chunk_z - 1],
+            std::iter::once((CHUNK_SIDE - 1, CHUNK_SIDE - 1)),
+        );
+        west_edge.extend(neighbor_heights(
+            &mut neighbors,
+            region,
+            [chunk_x - 1, chunk_z],
+            (0..CHUNK_SIDE - 1).map(|z| (CHUNK_SIDE - 1, z)),
+        ));
+        let mut northwest = Vec::with_capacity(sample_count);
+        for (west, row) in west_edge.into_iter().zip(north.chunks_exact(CHUNK_SIDE)) {
+            northwest.push(west);
+            northwest.extend_from_slice(&row[..CHUNK_SIDE - 1]);
+        }
+        (north, northwest)
+    } else {
+        // The overview samples odd x/z coordinates, so both adjacent columns are local.
+        let north = chunk.surface_columns(positions.clone().map(|(x, z)| (x, z - 1)));
+        let northwest = chunk.surface_columns(positions.map(|(x, z)| (x - 1, z - 1)));
+        (
+            north.into_iter().map(terrain_height).collect(),
+            northwest.into_iter().map(terrain_height).collect(),
+        )
+    };
+    let deltas = |neighbors: Vec<_>| {
+        heights
+            .iter()
+            .copied()
+            .zip(neighbors)
+            .map(|(current, neighbor)| height_delta(current, neighbor))
+            .collect()
+    };
+    Ok(Some(MapChunkSurface {
+        biomes,
+        colors,
+        north_height_deltas: deltas(north_heights),
+        northwest_height_deltas: deltas(northwest_heights),
+    }))
 }
 
 #[cfg(test)]
@@ -546,7 +633,7 @@ mod tests {
                 .collect(),
         };
         assert_eq!(
-            chunk.surface_columns(1),
+            chunk.surface_columns((0..COLUMN_COUNT).map(|sample| sample_position(sample, 1))),
             [Some(SurfaceColumn {
                 y: -64,
                 block: None
@@ -615,7 +702,21 @@ mod tests {
         };
         // First available block is above the glass section at Y=16 (32 relative to the bottom).
         let heights_per_word = (0..10).fold(0, |word, index| word | (32i64 << (6 * index)));
-        let heightmap = LongArray::new(vec![heights_per_word; COLUMN_COUNT.div_ceil(10)]);
+        let mut heights = vec![heights_per_word; COLUMN_COUNT.div_ceil(10)];
+        for (x, z, height) in [
+            (0, 0, 15),
+            (1, 1, 15),
+            (1, 2, 13),
+            (0, 15, 14),
+            (1, 15, 10),
+            (15, 0, 12),
+            (15, 15, 11),
+        ] {
+            let column = z * CHUNK_SIDE + x;
+            let shift = (column % 10) * 6;
+            heights[column / 10] = (heights[column / 10] & !(63 << shift)) | (height << shift);
+        }
+        let heightmap = LongArray::new(heights);
         let chunk = compound([
             ("yPos", Value::Int(-1)),
             ("Status", Value::String("minecraft:full".into())),
@@ -664,6 +765,22 @@ mod tests {
         assert_eq!(biomes[4].as_deref(), Some(names[1]));
         assert_eq!(biomes[8].as_deref(), Some(names[0]));
         assert!(map.colors.iter().all(Option::is_none));
+        assert_eq!(map.north_height_deltas[1], 0);
+        assert_eq!(map.north_height_deltas[CHUNK_SIDE + 1], -1);
+        assert_eq!(map.north_height_deltas[CHUNK_SIDE * 2 + 1], -2);
+        assert_eq!(map.northwest_height_deltas[0], 0);
+        assert_eq!(map.northwest_height_deltas[CHUNK_SIDE * 2 + 1], -3);
+
+        // The north row reaches into another region at negative chunk coordinates.
+        let mut north_region = region_data.clone();
+        north_region[124..128].fill(0);
+        north_region[4092..4096].copy_from_slice(&[0, 0, 2, 1]);
+        fs::write(region.join("r.-1.-1.mca"), north_region).unwrap();
+        let with_north = read_map_surface(&region, [-1, 0], None, 1, None, &textures)
+            .unwrap()
+            .unwrap();
+        assert_eq!(with_north.north_height_deltas[1], 6);
+
         let overview = read_map_surfaces(
             game.path(),
             "Example",
@@ -677,6 +794,11 @@ mod tests {
         let tile = overview[0].as_ref().unwrap().as_ref().unwrap();
         assert_eq!(tile.colors.len(), 64);
         assert_eq!(tile.biomes[0].as_deref(), Some(names[0]));
+        assert_eq!(tile.north_height_deltas.len(), 64);
+        assert_eq!(tile.north_height_deltas[0], -1);
+        assert_eq!(tile.north_height_deltas[8], 3);
+        assert_eq!(tile.northwest_height_deltas.len(), 64);
+        assert_eq!(tile.northwest_height_deltas[0], 0);
         assert!(overview[1].as_ref().unwrap().is_none());
         assert_eq!(
             read_map_surface(&region, [-2, 0], None, 1, None, &textures).unwrap(),
@@ -686,6 +808,20 @@ mod tests {
             read_map_surface(&region, [0, 0], None, 1, None, &textures).unwrap(),
             None
         );
+
+        // Add the west and northwest chunks, reusing the fixture at each location.
+        region_data[120..124].copy_from_slice(&[0, 0, 2, 1]);
+        fs::write(&region_file, &region_data).unwrap();
+        let north_file = region.join("r.-1.-1.mca");
+        let mut north_region = fs::read(&north_file).unwrap();
+        north_region[4088..4092].copy_from_slice(&[0, 0, 2, 1]);
+        fs::write(north_file, north_region).unwrap();
+        let with_neighbors = read_map_surface(&region, [-1, 0], None, 1, None, &textures)
+            .unwrap()
+            .unwrap();
+        assert_eq!(with_neighbors.northwest_height_deltas[0], 4);
+        assert_eq!(with_neighbors.northwest_height_deltas[1], 2);
+        assert_eq!(with_neighbors.northwest_height_deltas[CHUNK_SIDE], 4);
 
         region_data.truncate(8192);
         fs::write(region_file, region_data).unwrap();
