@@ -174,9 +174,6 @@ export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biom
   const biome = chunk?.biomes[localZ * chunkSide + localX];
   const biomeName = biome && biomeNames ? (biomeNames[`biome.${biome.replace(/[:/]/g, ".")}`] || biome) : null;
 
-  // The repeated texture is two blocks wide. Shift by one block for odd world parity.
-  const patternShift = (spawnX + spawnZ) % 2 === 0 ? 0 : blockSize;
-
   return (
     <details className="save-map" onToggle={(event) => onOpenChange(event.currentTarget.open)}>
       <summary>存档地图</summary>
@@ -186,10 +183,6 @@ export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biom
         role="group"
         aria-label="地图，可拖动或用方向键移动，用滚轮缩放"
         tabIndex={0}
-        style={{
-          backgroundSize: `${2 * blockSize}px ${2 * blockSize}px`,
-          backgroundPosition: `calc(50% + ${offset.x + halfBlock - patternShift}px) calc(50% + ${offset.z + halfBlock}px)`,
-        }}
         onPointerDown={startDrag}
         onPointerMove={movePointer}
         onPointerUp={endDrag}

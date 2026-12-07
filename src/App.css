@@ -301,8 +301,7 @@ body {
   position: relative;
   aspect-ratio: 4 / 3;
   margin: 0.25rem 1rem 1rem;
-  background-color: #ffffff;
-  background-image: conic-gradient(#000000 0deg 90deg, #ffffff 90deg 180deg, #000000 180deg 270deg, #ffffff 270deg);
+  background-color: #000000;
   cursor: grab;
   touch-action: none;
   user-select: none;
