@@ -2,13 +2,19 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 
 export type MapChunk = { x: number; z: number; key: string };
-export type MapChunkSurface = { biomes: (string | null)[]; grassColumns: number[] };
+export type MapChunkSurface = { biomes: (string | null)[]; colors: (number | null)[] };
 export const chunkSide = 16;
 
 const concurrentReads = 3;
 const maxCachedChunks = 1024;
 
-export function useMapChunks(instancePath: string, saveFolder: string, open: boolean, visible: MapChunk[]) {
+export function useMapChunks(
+  instancePath: string,
+  saveFolder: string,
+  open: boolean,
+  visible: MapChunk[],
+  clientJarPath: string | null | undefined,
+) {
   const cache = useRef(new Map<string, MapChunkSurface | null>());
   const pending = useRef(new Map<string, Promise<MapChunkSurface | null>>());
   const [chunks, setChunks] = useState<ReadonlyMap<string, MapChunkSurface | null>>(() => new Map());
@@ -22,6 +28,7 @@ export function useMapChunks(instancePath: string, saveFolder: string, open: boo
       }
       return;
     }
+    if (clientJarPath === undefined) return;
 
     let active = true;
     const timer = window.setTimeout(() => {
@@ -55,6 +62,7 @@ export function useMapChunks(instancePath: string, saveFolder: string, open: boo
               saveFolder,
               chunkX: chunk.x,
               chunkZ: chunk.z,
+              clientJarPath,
             }).catch(() => null).then((data) => {
               if (!data) return null;
               // Keep successful reads even if the viewport moved before they finished.
@@ -82,7 +90,7 @@ export function useMapChunks(instancePath: string, saveFolder: string, open: boo
       active = false;
       window.clearTimeout(timer);
     };
-  }, [instancePath, saveFolder, open, visible]);
+  }, [instancePath, saveFolder, open, visible, clientJarPath]);
 
   return chunks;
 }

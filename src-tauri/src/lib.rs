@@ -1,5 +1,6 @@
 mod client_jar;
 mod map_biomes;
+mod map_textures;
 mod mods;
 mod nbt;
 mod resources;
@@ -140,13 +141,18 @@ async fn read_map_surface(
     save_folder: String,
     chunk_x: i32,
     chunk_z: i32,
+    client_jar_path: Option<String>,
+    textures: tauri::State<'_, std::sync::Arc<map_textures::MapTextures>>,
 ) -> Result<Option<map_biomes::MapChunkSurface>, String> {
+    let textures = std::sync::Arc::clone(textures.inner());
     tauri::async_runtime::spawn_blocking(move || {
         map_biomes::read_map_surface(
             std::path::Path::new(&instance_path),
             &save_folder,
             chunk_x,
             chunk_z,
+            client_jar_path.as_deref().map(std::path::Path::new),
+            &textures,
         )
     })
     .await
@@ -176,6 +182,7 @@ fn greet(name: &str) -> String {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(std::sync::Arc::new(map_textures::MapTextures::default()))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![

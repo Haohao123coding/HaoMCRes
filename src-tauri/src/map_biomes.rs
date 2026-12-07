@@ -1,10 +1,13 @@
-use crate::saves::{level_path, read_level_bytes};
+use crate::{
+    map_textures::MapTextures,
+    saves::{level_path, read_level_bytes},
+};
 use fastnbt::LongArray;
 use flate2::read::{GzDecoder, ZlibDecoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -19,13 +22,13 @@ const MAX_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
 #[serde(rename_all = "camelCase")]
 pub struct MapChunkSurface {
     biomes: Vec<Option<String>>,
-    grass_columns: Vec<u8>,
+    colors: Vec<Option<u32>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct SurfaceColumn {
+struct SurfaceColumn<'a> {
     y: i32,
-    is_grass: bool,
+    block: Option<&'a BlockState>,
 }
 
 #[derive(Deserialize)]
@@ -53,21 +56,30 @@ struct Palette<T> {
     data: Option<LongArray>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
 #[serde(untagged)]
-enum BlockState {
+pub enum BlockState {
     Identifier(String),
     WithProperties {
         // Mixed NBT lists wrap plain IDs in a compound with an empty key.
         #[serde(rename = "Name", alias = "id", alias = "")]
         name: String,
+        #[serde(rename = "Properties", alias = "properties", default)]
+        properties: BTreeMap<String, String>,
     },
 }
 
 impl BlockState {
-    fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         match self {
-            Self::Identifier(name) | Self::WithProperties { name } => name,
+            Self::Identifier(name) | Self::WithProperties { name, .. } => name,
+        }
+    }
+
+    pub fn property(&self, key: &str) -> Option<&str> {
+        match self {
+            Self::Identifier(_) => None,
+            Self::WithProperties { properties, .. } => properties.get(key).map(String::as_str),
         }
     }
 }
@@ -101,7 +113,7 @@ impl Chunk {
             .find(|section| i32::from(section.y) == y)
     }
 
-    fn surface_columns(&self) -> [Option<SurfaceColumn>; COLUMN_COUNT] {
+    fn surface_columns(&self) -> [Option<SurfaceColumn<'_>>; COLUMN_COUNT] {
         let Some(top_section) = self
             .sections
             .iter()
@@ -141,11 +153,11 @@ impl Chunk {
                 let section_bottom = section_y * 16;
                 for y in (section_bottom..=start.min(section_bottom + 15)).rev() {
                     let index = (y - section_bottom) as usize * COLUMN_COUNT + column;
-                    let Some(block) = states.get(index, 4).map(BlockState::name) else {
+                    let Some(block) = states.get(index, 4) else {
                         continue;
                     };
                     if !matches!(
-                        block,
+                        block.name(),
                         "minecraft:air"
                             | "minecraft:cave_air"
                             | "minecraft:void_air"
@@ -161,7 +173,7 @@ impl Chunk {
                     ) {
                         return Some(SurfaceColumn {
                             y,
-                            is_grass: block == "minecraft:grass_block",
+                            block: Some(block),
                         });
                     }
                 }
@@ -169,7 +181,7 @@ impl Chunk {
             // Fully generated air columns can still have saved biome samples.
             Some(SurfaceColumn {
                 y: saved_surface.unwrap_or(bottom).max(bottom),
-                is_grass: false,
+                block: None,
             })
         })
     }
@@ -334,6 +346,8 @@ pub fn read_map_surface(
     save_folder: &str,
     chunk_x: i32,
     chunk_z: i32,
+    client_jar: Option<&Path>,
+    textures: &MapTextures,
 ) -> Option<MapChunkSurface> {
     if !(-1_875_001..=1_875_000).contains(&chunk_x) || !(-1_875_001..=1_875_000).contains(&chunk_z)
     {
@@ -356,17 +370,20 @@ pub fn read_map_surface(
         return None;
     }
     let surface = chunk.surface_columns();
+    let colors = textures.colors(
+        client_jar,
+        surface
+            .iter()
+            .map(|column| column.and_then(|column| column.block)),
+    );
+    let heights = surface.map(|column| column.map(|column| column.y));
     let seed = biome_seed(world, &level);
     let mut chunks = HashMap::from([((chunk_x, chunk_z), Some(chunk))]);
-    let mut grass_columns = Vec::new();
-    let biomes = surface
+    let biomes = heights
         .into_iter()
         .enumerate()
-        .map(|(column, surface)| {
-            let SurfaceColumn { y, is_grass } = surface?;
-            if is_grass {
-                grass_columns.push(column as u8);
-            }
+        .map(|(column, height)| {
+            let y = height?;
             let x = chunk_x * 16 + (column % CHUNK_SIDE) as i32;
             let z = chunk_z * 16 + (column / CHUNK_SIDE) as i32;
             let direct = [x.div_euclid(4), y.div_euclid(4), z.div_euclid(4)];
@@ -377,10 +394,7 @@ pub fn read_map_surface(
             sample_biome(&mut chunks, &region, direct).map(str::to_owned)
         })
         .collect();
-    Some(MapChunkSurface {
-        biomes,
-        grass_columns,
-    })
+    Some(MapChunkSurface { biomes, colors })
 }
 
 #[cfg(test)]
@@ -447,7 +461,7 @@ mod tests {
             chunk.surface_columns(),
             [Some(SurfaceColumn {
                 y: -64,
-                is_grass: false
+                block: None
             }); COLUMN_COUNT]
         );
         assert_eq!(
@@ -540,13 +554,17 @@ mod tests {
         region_data.resize(12288, 0);
         fs::write(region.join("r.-1.0.mca"), region_data).unwrap();
 
-        let map = read_map_surface(game.path(), "Example", -1, 0).unwrap();
+        let textures = MapTextures::default();
+        let map = read_map_surface(game.path(), "Example", -1, 0, None, &textures).unwrap();
         let biomes = map.biomes;
         assert_eq!(biomes.len(), COLUMN_COUNT);
         assert_eq!(biomes[0].as_deref(), Some(names[0]));
         assert_eq!(biomes[4].as_deref(), Some(names[1]));
         assert_eq!(biomes[8].as_deref(), Some(names[0]));
-        assert_eq!(map.grass_columns, [0, 255]);
-        assert_eq!(read_map_surface(game.path(), "Example", -2, 0), None);
+        assert!(map.colors.iter().all(Option::is_none));
+        assert_eq!(
+            read_map_surface(game.path(), "Example", -2, 0, None, &textures),
+            None
+        );
     }
 }

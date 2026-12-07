@@ -14,12 +14,13 @@ const keyboardSteps = new Map<string, MapPoint>([
   ["ArrowDown", { x: 0, z: 1 }],
 ]);
 
-export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biomeNames, open, onOpenChange }: {
+export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biomeNames, clientJarPath, open, onOpenChange }: {
   spawnX: number;
   spawnZ: number;
   instancePath: string;
   saveFolder: string;
   biomeNames?: Readonly<Record<string, string>>;
+  clientJarPath?: string | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
@@ -163,7 +164,7 @@ export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biom
     const distance = (chunk: MapChunk) => (chunk.x - centerX) ** 2 + (chunk.z - centerZ) ** 2;
     return tiles.sort((left, right) => distance(left) - distance(right));
   }, [size.width, size.height, minX, maxX, minZ, maxZ]);
-  const mapChunks = useMapChunks(instancePath, saveFolder, open, visibleChunks);
+  const mapChunks = useMapChunks(instancePath, saveFolder, open, visibleChunks, clientJarPath);
   const chunkX = Math.floor(x / chunkSide);
   const chunkZ = Math.floor(z / chunkSide);
   const chunkKey = `${chunkX},${chunkZ}`;

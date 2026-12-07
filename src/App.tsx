@@ -314,6 +314,7 @@ function SaveInfo({ details, folder, instancePath, onEdit, showDebugInfo }: {
         instancePath={instancePath}
         saveFolder={folder}
         biomeNames={clientResources?.biomeNames}
+        clientJarPath={clientResources?.clientJarPath}
         open={mapOpen}
         onOpenChange={setMapOpen}
       />

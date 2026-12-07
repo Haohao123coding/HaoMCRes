@@ -11,7 +11,7 @@ export default function SaveMapTerrain({ width, height, blockSize, worldX, world
   chunks: ReadonlyMap<string, MapChunkSurface | null>;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
-  const images = useRef(new WeakMap<MapChunkSurface, HTMLCanvasElement>());
+  const images = useRef(new WeakMap<MapChunkSurface, HTMLCanvasElement | null>());
   const pixelRatio = window.devicePixelRatio;
 
   useLayoutEffect(() => {
@@ -26,20 +26,31 @@ export default function SaveMapTerrain({ width, height, blockSize, worldX, world
 
     for (const tile of visible) {
       const surface = chunks.get(tile.key);
-      if (!surface?.grassColumns.length) continue;
+      if (!surface) continue;
 
       let image = images.current.get(surface);
-      if (!image) {
+      if (image === undefined) {
+        if (surface.colors.every((color) => color === null)) {
+          images.current.set(surface, null);
+          continue;
+        }
         image = document.createElement("canvas");
         image.width = image.height = chunkSide;
         const tileContext = image.getContext("2d");
         if (!tileContext) continue;
-        tileContext.fillStyle = "#55aa33";
-        for (const column of surface.grassColumns) {
-          tileContext.fillRect(column % chunkSide, Math.floor(column / chunkSide), 1, 1);
-        }
+        const pixels = tileContext.createImageData(chunkSide, chunkSide);
+        surface.colors.forEach((color, column) => {
+          if (color === null) return;
+          const offset = column * 4;
+          pixels.data[offset] = color >> 16;
+          pixels.data[offset + 1] = (color >> 8) & 0xff;
+          pixels.data[offset + 2] = color & 0xff;
+          pixels.data[offset + 3] = 255;
+        });
+        tileContext.putImageData(pixels, 0, 0);
         images.current.set(surface, image);
       }
+      if (!image) continue;
 
       const left = width / 2 + (tile.x * chunkSide - worldX) * blockSize;
       const top = height / 2 + (tile.z * chunkSide - worldZ) * blockSize;
