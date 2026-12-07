@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent } from "react";
 import SaveMapTerrain from "./SaveMapTerrain";
 import { chunkSide, type MapChunk, useMapChunks } from "./useMapChunks";
 
@@ -7,6 +7,7 @@ type MapPoint = { x: number; z: number };
 const initialBlockSize = 16;
 const minBlockSize = 2;
 const maxBlockSize = 128;
+const coordinateLimit = 30_000_000;
 const keyboardSteps = new Map<string, MapPoint>([
   ["ArrowLeft", { x: -1, z: 0 }],
   ["ArrowRight", { x: 1, z: 0 }],
@@ -29,6 +30,7 @@ export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biom
     offset: { x: 0, z: 0 },
   });
   const [pointer, setPointer] = useState<MapPoint | null>(null);
+  const [copyStatus, setCopyStatus] = useState("");
   const [size, setSize] = useState({ width: 0, height: 0 });
   const preview = useRef<HTMLDivElement>(null);
   const drag = useRef<{ id: number; start: MapPoint; offset: MapPoint } | null>(null);
@@ -142,6 +144,35 @@ export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biom
     }));
   }
 
+  function centerOn(x: number, z: number) {
+    setPointer(null);
+    setCopyStatus("");
+    setView((current) => ({
+      ...current,
+      offset: {
+        x: (spawnX - x) * current.blockSize,
+        z: (spawnZ - z) * current.blockSize,
+      },
+    }));
+  }
+
+  function jumpToCoordinates(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    centerOn(Number(fields.get("x")), Number(fields.get("z")));
+  }
+
+  async function copyCoordinates() {
+    const coordinates = `${Math.floor(worldX)} ${Math.floor(worldZ)}`;
+    setPointer(null);
+    try {
+      await navigator.clipboard.writeText(coordinates);
+      setCopyStatus(`已复制 ${coordinates}`);
+    } catch {
+      setCopyStatus("复制坐标失败");
+    }
+  }
+
   const halfBlock = blockSize / 2;
   const worldX = spawnX + (halfBlock - offset.x) / blockSize;
   const worldZ = spawnZ + (halfBlock - offset.z) / blockSize;
@@ -171,12 +202,26 @@ export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biom
   const chunk = mapChunks.get(chunkKey);
   const localX = x - chunkX * chunkSide;
   const localZ = z - chunkZ * chunkSide;
-  const biome = chunk?.biomes[localZ * chunkSide + localX];
+  const biome = chunk && chunk !== "error" ? chunk.biomes[localZ * chunkSide + localX] : null;
   const biomeName = biome && biomeNames ? (biomeNames[`biome.${biome.replace(/[:/]/g, ".")}`] || biome) : null;
 
   return (
     <details className="save-map" onToggle={(event) => onOpenChange(event.currentTarget.open)}>
       <summary>存档地图</summary>
+      <form className="save-map-controls" onSubmit={jumpToCoordinates}>
+        <label>
+          X
+          <input name="x" type="number" required min={-coordinateLimit} max={coordinateLimit} />
+        </label>
+        <label>
+          Z
+          <input name="z" type="number" required min={-coordinateLimit} max={coordinateLimit} />
+        </label>
+        <button type="submit">跳转</button>
+        <button type="button" onClick={() => centerOn(spawnX, spawnZ)}>回出生点</button>
+        <button type="button" title="复制地图中心的 X Z 坐标" onClick={copyCoordinates}>复制坐标</button>
+        <span role="status">{copyStatus}</span>
+      </form>
       <div
         ref={preview}
         className="save-map-preview"
@@ -203,22 +248,30 @@ export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biom
           />
         )}
         {open && (
-          <div className="save-map-loading-layer" aria-hidden="true">
-            {visibleChunks.filter((tile) => !mapChunks.has(tile.key)).map((tile) => (
-              <span
-                className="save-map-tile-spinner"
-                key={tile.key}
-                style={{
-                  left: `calc(50% + ${((tile.x + 0.5) * chunkSide - worldX) * blockSize}px)`,
-                  top: `calc(50% + ${((tile.z + 0.5) * chunkSide - worldZ) * blockSize}px)`,
-                }}
-              />
-            ))}
+          <div className="save-map-tile-status-layer" aria-hidden="true">
+            {visibleChunks.map((tile) => {
+              const result = mapChunks.get(tile.key);
+              if (result !== undefined && result !== "error") return null;
+
+              return (
+                <span
+                  className={result === "error" ? "save-map-tile-status error" : "save-map-tile-status loading"}
+                  key={tile.key}
+                  style={{
+                    left: `calc(50% + ${((tile.x + 0.5) * chunkSide - worldX) * blockSize}px)`,
+                    top: `calc(50% + ${((tile.z + 0.5) * chunkSide - worldZ) * blockSize}px)`,
+                  }}
+                >
+                  {result === "error" ? "×" : null}
+                </span>
+              );
+            })}
           </div>
         )}
         <div className="save-map-position">
           <span>X: {x}　Z: {z}</span>
           {biomeName && <span>{biomeName}</span>}
+          {chunk === "error" && <span>区块读取失败</span>}
         </div>
       </div>
     </details>

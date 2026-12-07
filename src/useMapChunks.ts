@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 
 export type MapChunk = { x: number; z: number; key: string };
 export type MapChunkSurface = { biomes: (string | null)[]; colors: (number | null)[] };
+export type MapChunkResult = MapChunkSurface | null | "error";
 export const chunkSide = 16;
 
 const concurrentReads = 3;
@@ -15,16 +16,16 @@ export function useMapChunks(
   visible: MapChunk[],
   clientJarPath: string | null | undefined,
 ) {
-  const cache = useRef(new Map<string, MapChunkSurface | null>());
-  const pending = useRef(new Map<string, Promise<MapChunkSurface | null>>());
-  const [chunks, setChunks] = useState<ReadonlyMap<string, MapChunkSurface | null>>(() => new Map());
+  const cache = useRef(new Map<string, MapChunkResult>());
+  const pending = useRef(new Map<string, Promise<MapChunkResult>>());
+  const [chunks, setChunks] = useState<ReadonlyMap<string, MapChunkResult>>(() => new Map());
 
   useEffect(() => {
     const cached = cache.current;
     const requests = pending.current;
     if (!open) {
       for (const [key, data] of cached) {
-        if (data === null) cached.delete(key);
+        if (data === null || data === "error") cached.delete(key);
       }
       return;
     }
@@ -35,7 +36,7 @@ export function useMapChunks(
       const visibleKeys = new Set(visible.map((chunk) => chunk.key));
       const cacheLimit = Math.max(visible.length, maxCachedChunks);
       for (const [key, data] of cached) {
-        if (!visibleKeys.has(key) && (data === null || cached.size > cacheLimit)) {
+        if (!visibleKeys.has(key) && (data === null || data === "error" || cached.size > cacheLimit)) {
           cached.delete(key);
         }
       }
@@ -63,12 +64,11 @@ export function useMapChunks(
               chunkX: chunk.x,
               chunkZ: chunk.z,
               clientJarPath,
-            }).catch(() => null).then((data) => {
-              if (!data) return null;
+            }).then((data) => {
               // Keep successful reads even if the viewport moved before they finished.
-              cached.set(chunk.key, data);
+              if (data) cached.set(chunk.key, data);
               return data;
-            }).finally(() => {
+            }).catch(() => "error" as const).finally(() => {
               requests.delete(chunk.key);
             });
             requests.set(chunk.key, request);

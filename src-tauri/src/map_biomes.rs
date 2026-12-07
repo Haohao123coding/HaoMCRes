@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
     sync::Arc,
 };
@@ -202,55 +202,83 @@ impl Chunk {
     }
 }
 
-fn read_chunk(region: &Path, chunk_x: i32, chunk_z: i32) -> Option<Chunk> {
+fn read_chunk(region: &Path, chunk_x: i32, chunk_z: i32) -> io::Result<Option<Chunk>> {
     let region_x = chunk_x.div_euclid(32);
     let region_z = chunk_z.div_euclid(32);
-    let mut file = File::open(region.join(format!("r.{region_x}.{region_z}.mca"))).ok()?;
+    let mut file = match File::open(region.join(format!("r.{region_x}.{region_z}.mca"))) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let index = chunk_x.rem_euclid(32) + chunk_z.rem_euclid(32) * 32;
-    file.seek(SeekFrom::Start(index as u64 * 4)).ok()?;
+    file.seek(SeekFrom::Start(index as u64 * 4))?;
     let mut location = [0; 4];
-    file.read_exact(&mut location).ok()?;
+    file.read_exact(&mut location)?;
+    if location == [0; 4] {
+        return Ok(None);
+    }
     let sector = u32::from_be_bytes(location) >> 8;
     let sector_count = u64::from(location[3]);
     if sector < 2 || sector_count == 0 {
-        return None;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid chunk location",
+        ));
     }
 
-    file.seek(SeekFrom::Start(u64::from(sector) * SECTOR_SIZE))
-        .ok()?;
+    file.seek(SeekFrom::Start(u64::from(sector) * SECTOR_SIZE))?;
     let mut header = [0; 5];
-    file.read_exact(&mut header).ok()?;
-    let length = u64::from(u32::from_be_bytes(header[..4].try_into().ok()?));
+    file.read_exact(&mut header)?;
+    let [a, b, c, d, compression] = header;
+    let length = u64::from(u32::from_be_bytes([a, b, c, d]));
     if length == 0 || length + 4 > sector_count * SECTOR_SIZE {
-        return None;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid chunk length",
+        ));
     }
-    let compressed: Box<dyn Read> = if header[4] & 0x80 != 0 {
+    let compressed: Box<dyn Read> = if compression & 0x80 != 0 {
         if length != 1 {
-            return None;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid external chunk length",
+            ));
         }
-        let external = File::open(region.join(format!("c.{chunk_x}.{chunk_z}.mcc"))).ok()?;
-        if external.metadata().ok()?.len() > MAX_CHUNK_BYTES {
-            return None;
+        let external = File::open(region.join(format!("c.{chunk_x}.{chunk_z}.mcc")))?;
+        if external.metadata()?.len() > MAX_CHUNK_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "external chunk is too large",
+            ));
         }
         Box::new(external)
     } else {
         Box::new(file.take(length - 1))
     };
-    let decompressed: Box<dyn Read> = match header[4] & 0x7f {
+    let decompressed: Box<dyn Read> = match compression & 0x7f {
         1 => Box::new(GzDecoder::new(compressed)),
         2 => Box::new(ZlibDecoder::new(compressed)),
         3 => compressed,
-        _ => return None,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported chunk compression",
+            ));
+        }
     };
     let mut bytes = Vec::new();
     decompressed
         .take(MAX_CHUNK_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_CHUNK_BYTES {
-        return None;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "decompressed chunk is too large",
+        ));
     }
-    fastnbt::from_bytes(&bytes).ok()
+    fastnbt::from_bytes(&bytes)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 #[derive(Deserialize)]
@@ -341,7 +369,7 @@ fn sample_biome<'a>(
     }
     chunks
         .entry((chunk_x, chunk_z))
-        .or_insert_with(|| read_chunk(region, chunk_x, chunk_z))
+        .or_insert_with(|| read_chunk(region, chunk_x, chunk_z).ok().flatten())
         .as_ref()?
         .biome_at_sample(sample)
 }
@@ -353,26 +381,31 @@ pub fn read_map_surface(
     chunk_z: i32,
     client_jar: Option<&Path>,
     textures: &MapTextures,
-) -> Option<MapChunkSurface> {
+) -> io::Result<Option<MapChunkSurface>> {
     if !(-1_875_001..=1_875_000).contains(&chunk_x) || !(-1_875_001..=1_875_000).contains(&chunk_z)
     {
-        return None;
+        return Ok(None);
     }
-    let level = level_path(instance, save_folder).ok()?;
-    let world = level.parent()?;
+    let level = level_path(instance, save_folder)?;
+    let world = level
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid world path"))?;
     let modern_region = world.join("dimensions/minecraft/overworld/region");
-    let region = if modern_region.is_dir() {
-        modern_region
-    } else {
-        world.join("region")
+    let region = match modern_region.metadata() {
+        Ok(metadata) if metadata.is_dir() => modern_region,
+        Ok(_) => world.join("region"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => world.join("region"),
+        Err(error) => return Err(error),
     };
-    let chunk = read_chunk(&region, chunk_x, chunk_z)?;
+    let Some(chunk) = read_chunk(&region, chunk_x, chunk_z)? else {
+        return Ok(None);
+    };
     if chunk
         .status
         .as_deref()
         .is_some_and(|status| !matches!(status, "full" | "minecraft:full"))
     {
-        return None;
+        return Ok(None);
     }
     let surface = chunk.surface_columns();
     let seed = biome_seed(world, &level);
@@ -417,7 +450,7 @@ pub fn read_map_surface(
         }),
         biome_at,
     );
-    Some(MapChunkSurface { biomes, colors })
+    Ok(Some(MapChunkSurface { biomes, colors }))
 }
 
 #[cfg(test)]
@@ -575,10 +608,13 @@ mod tests {
         region_data.push(2);
         region_data.extend_from_slice(&payload);
         region_data.resize(12288, 0);
-        fs::write(region.join("r.-1.0.mca"), region_data).unwrap();
+        let region_file = region.join("r.-1.0.mca");
+        fs::write(&region_file, &region_data).unwrap();
 
         let textures = MapTextures::default();
-        let map = read_map_surface(game.path(), "Example", -1, 0, None, &textures).unwrap();
+        let map = read_map_surface(game.path(), "Example", -1, 0, None, &textures)
+            .unwrap()
+            .unwrap();
         let biomes = map.biomes;
         assert_eq!(biomes.len(), COLUMN_COUNT);
         assert_eq!(biomes[0].as_deref(), Some(names[0]));
@@ -586,8 +622,21 @@ mod tests {
         assert_eq!(biomes[8].as_deref(), Some(names[0]));
         assert!(map.colors.iter().all(Option::is_none));
         assert_eq!(
-            read_map_surface(game.path(), "Example", -2, 0, None, &textures),
+            read_map_surface(game.path(), "Example", -2, 0, None, &textures).unwrap(),
             None
+        );
+        assert_eq!(
+            read_map_surface(game.path(), "Example", 0, 0, None, &textures).unwrap(),
+            None
+        );
+
+        region_data.truncate(8192);
+        fs::write(region_file, region_data).unwrap();
+        assert_eq!(
+            read_map_surface(game.path(), "Example", -1, 0, None, &textures)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
         );
     }
 }

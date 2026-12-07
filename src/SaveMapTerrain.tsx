@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef } from "react";
-import { chunkSide, type MapChunk, type MapChunkSurface } from "./useMapChunks";
+import { chunkSide, type MapChunk, type MapChunkResult, type MapChunkSurface } from "./useMapChunks";
 
 export default function SaveMapTerrain({ width, height, blockSize, worldX, worldZ, visible, chunks }: {
   width: number;
@@ -8,7 +8,7 @@ export default function SaveMapTerrain({ width, height, blockSize, worldX, world
   worldX: number;
   worldZ: number;
   visible: MapChunk[];
-  chunks: ReadonlyMap<string, MapChunkSurface | null>;
+  chunks: ReadonlyMap<string, MapChunkResult>;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const images = useRef(new WeakMap<MapChunkSurface, HTMLCanvasElement | null>());
@@ -26,7 +26,7 @@ export default function SaveMapTerrain({ width, height, blockSize, worldX, world
 
     for (const tile of visible) {
       const surface = chunks.get(tile.key);
-      if (!surface) continue;
+      if (!surface || surface === "error") continue;
 
       let image = images.current.get(surface);
       if (image === undefined) {
