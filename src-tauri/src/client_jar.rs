@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     env,
     fs::{self, File},
@@ -31,12 +32,15 @@ pub fn read_resources(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct JarVersion {
     id: Option<String>,
     name: Option<String>,
     world_version: Option<i32>,
+    stable: Option<bool>,
 }
+
+const BLOCK_TEXTURE: &str = "assets/minecraft/textures/block/stone.png";
 
 fn jar_paths(directory: &Path) -> impl Iterator<Item = PathBuf> {
     fs::read_dir(directory)
@@ -50,19 +54,21 @@ fn jar_paths(directory: &Path) -> impl Iterator<Item = PathBuf> {
         })
 }
 
-fn match_version(path: &Path, name: Option<&str>, data_version: Option<i32>) -> Option<bool> {
-    let mut jar = ZipArchive::new(fs::File::open(path).ok()?).ok()?;
+fn client_archive(path: &Path) -> Option<ZipArchive<File>> {
+    let jar = ZipArchive::new(File::open(path).ok()?).ok()?;
     jar.index_for_name("net/minecraft/client/main/Main.class")?;
-    if jar
-        .index_for_name("assets/minecraft/textures/block/stone.png")
-        .is_none()
+    if jar.index_for_name(BLOCK_TEXTURE).is_none()
         && jar
             .index_for_name("assets/minecraft/textures/blocks/stone.png")
             .is_none()
     {
         return None;
     }
+    Some(jar)
+}
 
+fn match_version(path: &Path, name: Option<&str>, data_version: Option<i32>) -> Option<bool> {
+    let mut jar = client_archive(path)?;
     let version: JarVersion = match jar.by_name("version.json") {
         Ok(file) if file.size() <= 64 * 1024 => {
             serde_json::from_reader(file.take(64 * 1024)).ok()?
@@ -95,10 +101,7 @@ fn game_roots(instance: &Path) -> Vec<PathBuf> {
     roots
 }
 
-pub fn find(instance: &Path, name: Option<&str>, data_version: Option<i32>) -> Option<PathBuf> {
-    if name.is_none() && data_version.is_none() {
-        return None;
-    }
+fn client_candidates(instance: &Path) -> Vec<PathBuf> {
     let mut candidates: Vec<_> = jar_paths(instance).collect();
     for root in game_roots(instance) {
         for versions in [
@@ -118,6 +121,14 @@ pub fn find(instance: &Path, name: Option<&str>, data_version: Option<i32>) -> O
         }
     }
 
+    candidates
+}
+
+pub fn find(instance: &Path, name: Option<&str>, data_version: Option<i32>) -> Option<PathBuf> {
+    if name.is_none() && data_version.is_none() {
+        return None;
+    }
+    let mut candidates = client_candidates(instance);
     candidates.sort_by_cached_key(|path| {
         let exact_filename =
             name.is_some() && path.file_stem().and_then(|stem| stem.to_str()) == name;
@@ -136,6 +147,76 @@ pub fn find(instance: &Path, name: Option<&str>, data_version: Option<i32>) -> O
         }
     }
     data_match
+}
+
+pub struct SchematicClient {
+    pub path: PathBuf,
+    pub version: String,
+    pub fallback: bool,
+}
+
+pub fn schematic_clients(
+    instance: &Path,
+    data_version: Option<i32>,
+) -> impl Iterator<Item = SchematicClient> {
+    rank_schematic_clients(client_candidates(instance), data_version)
+}
+
+fn rank_schematic_clients(
+    mut paths: Vec<PathBuf>,
+    data_version: Option<i32>,
+) -> impl Iterator<Item = SchematicClient> {
+    let expected = data_version.filter(|version| *version > 0);
+    paths.sort_unstable();
+    paths.dedup();
+    let mut ranked: Vec<_> = paths
+        .into_iter()
+        .filter_map(|path| {
+            let mut jar = client_archive(&path)?;
+            jar.index_for_name(BLOCK_TEXTURE)?;
+            let metadata: JarVersion = match jar.by_name("version.json") {
+                Ok(file) if file.size() <= 64 * 1024 => serde_json::from_reader(file).ok()?,
+                Err(zip::result::ZipError::FileNotFound) => JarVersion::default(),
+                _ => return None,
+            };
+            let filename = path.file_stem().and_then(|name| name.to_str());
+            let label = metadata.name.as_deref().or(metadata.id.as_deref());
+            let actual = metadata.world_version.filter(|version| *version > 0);
+            let release = label.or(filename).and_then(release_number);
+            let stable = metadata.stable.unwrap_or(release.is_some());
+            let (priority, distance) = match (expected, actual) {
+                (Some(wanted), Some(installed)) => (
+                    u8::from(installed < wanted),
+                    i64::from(installed.abs_diff(wanted)),
+                ),
+                (Some(_), None) if stable && release.is_some() => (2, 0),
+                (None, installed) if stable => (0, -i64::from(installed.unwrap_or(0))),
+                _ => return None,
+            };
+            let version = label
+                .map(str::to_owned)
+                .or_else(|| actual.map(|v| format!("DataVersion {v}")))
+                .or_else(|| filename.map(str::to_owned))?;
+            let fallback = expected.is_none() || expected != actual;
+            Some((
+                (priority, distance, Reverse(release)),
+                SchematicClient {
+                    path,
+                    version,
+                    fallback,
+                },
+            ))
+        })
+        .collect();
+    ranked.sort_by(|(left, _), (right, _)| left.cmp(right));
+    ranked.into_iter().map(|(_, client)| client)
+}
+
+fn release_number(version: &str) -> Option<Vec<u32>> {
+    if !version.contains('.') {
+        return None;
+    }
+    version.split('.').map(|part| part.parse().ok()).collect()
 }
 
 #[derive(Deserialize)]
@@ -262,6 +343,89 @@ pub fn biome_names(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn ranks_schematic_texture_versions_without_an_instance_preference() {
+        let root = tempfile::tempdir().unwrap();
+        let client = |file: &str, metadata: Option<&str>, is_client: bool| {
+            let path = root.path().join(file);
+            let mut jar = zip::ZipWriter::new(File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            if let Some(metadata) = metadata {
+                jar.start_file("version.json", options).unwrap();
+                jar.write_all(metadata.as_bytes()).unwrap();
+            }
+            jar.start_file(BLOCK_TEXTURE, options).unwrap();
+            if is_client {
+                jar.start_file("net/minecraft/client/main/Main.class", options)
+                    .unwrap();
+            }
+            jar.finish().unwrap();
+            path
+        };
+        let older = client(
+            "instance.jar",
+            Some(r#"{"name":"1.21","world_version":100,"stable":true}"#),
+            true,
+        );
+        let newer = client(
+            "renamed.jar",
+            Some(r#"{"name":"1.21.2","world_version":140,"stable":true}"#),
+            true,
+        );
+        let latest = client(
+            "latest.jar",
+            Some(r#"{"name":"1.21.10","world_version":150,"stable":true}"#),
+            true,
+        );
+        let snapshot = client(
+            "snapshot.jar",
+            Some(r#"{"name":"test-snapshot","world_version":160,"stable":false}"#),
+            true,
+        );
+        let server = client(
+            "server.jar",
+            Some(r#"{"name":"server","world_version":101,"stable":true}"#),
+            false,
+        );
+        let old_release = client("1.13.2.jar", None, true);
+        let candidates = vec![
+            older.clone(),
+            server.clone(),
+            snapshot.clone(),
+            newer,
+            latest,
+            old_release.clone(),
+        ];
+
+        let rank = |expected| {
+            rank_schematic_clients(candidates.clone(), expected)
+                .map(|client| (client.version, client.fallback))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rank(Some(140))[0], ("1.21.2".into(), false));
+        assert_eq!(rank(Some(101))[0], ("1.21.2".into(), true));
+        assert_eq!(rank(Some(170))[0], ("test-snapshot".into(), true));
+        assert_eq!(rank(None)[0], ("1.21.10".into(), true));
+        assert_eq!(rank(None).last(), Some(&("1.13.2".into(), true)));
+        assert!(
+            rank_schematic_clients(vec![server], Some(101))
+                .next()
+                .is_none()
+        );
+        assert!(
+            rank_schematic_clients(vec![snapshot], None)
+                .next()
+                .is_none()
+        );
+        assert_eq!(
+            rank_schematic_clients(vec![older, old_release], Some(140))
+                .next()
+                .unwrap()
+                .version,
+            "1.21"
+        );
+    }
 
     #[test]
     fn finds_renamed_client_by_data_version_and_rejects_wrong_or_server_jars() {

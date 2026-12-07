@@ -13,6 +13,9 @@ use std::{
 };
 use zip::ZipArchive;
 
+mod schematic;
+pub(crate) use schematic::{SchematicTextures, TILE_PIXELS, TextureTile};
+
 const MAX_ASSET_SIZE: u64 = 16 * 1024 * 1024;
 const MAX_REFERENCE_DEPTH: usize = 32;
 const FULL_TEXTURE: [f64; 4] = [0.0, 0.0, 16.0, 16.0];
@@ -313,6 +316,8 @@ impl TextureArchive {
         let fallback = ModelApplication {
             model: direct.clone(),
             x: 0,
+            y: 0,
+            uvlock: false,
         };
         if applications.is_empty() {
             applications.push(&fallback);
@@ -411,6 +416,10 @@ struct ModelApplication {
     model: String,
     #[serde(default)]
     x: i32,
+    #[serde(default)]
+    y: i32,
+    #[serde(default)]
+    uvlock: bool,
 }
 
 #[derive(Deserialize)]
@@ -551,6 +560,8 @@ struct ElementRotation {
 struct Face {
     texture: String,
     uv: Option<[f64; 4]>,
+    #[serde(default)]
+    rotation: i32,
     #[serde(rename = "tintindex")]
     tint_index: Option<i32>,
 }

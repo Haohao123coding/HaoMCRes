@@ -244,6 +244,11 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
       <div className="resource-preview-controls">
         <button type="button" onClick={() => setView(initialView)}>重置视角</button>
         {preview.faces.length === 0 && <span>没有可显示的方块</span>}
+        {preview.faces.length > 0 && (
+          <span>{preview.textureSource
+            ? `纹理版本 ${preview.textureSource.version}${preview.textureSource.fallback ? "（回退）" : ""}`
+            : "未找到可用的客户端纹理，使用白色材质"}</span>
+        )}
         {renderError && <span role="status">无法初始化 3D 渲染。</span>}
       </div>
       <div
