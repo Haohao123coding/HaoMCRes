@@ -1,11 +1,35 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
-    env, fs,
+    collections::{HashMap, HashSet},
+    env,
+    fs::{self, File},
     io::Read,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use zip::ZipArchive;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientResources {
+    client_jar_path: Option<PathBuf>,
+    biome_names: HashMap<String, String>,
+}
+
+pub fn read_resources(
+    instance: &Path,
+    version: Option<&str>,
+    data_version: Option<i32>,
+) -> ClientResources {
+    let client_jar_path = find(instance, version, data_version);
+    let biome_names = client_jar_path
+        .as_deref()
+        .map(|jar| biome_names(instance, jar, version))
+        .unwrap_or_default();
+    ClientResources {
+        client_jar_path,
+        biome_names,
+    }
+}
 
 #[derive(Deserialize)]
 struct JarVersion {
@@ -58,11 +82,7 @@ fn match_version(path: &Path, name: Option<&str>, data_version: Option<i32>) -> 
     }
 }
 
-pub fn find(instance: &Path, name: Option<&str>, data_version: Option<i32>) -> Option<PathBuf> {
-    if name.is_none() && data_version.is_none() {
-        return None;
-    }
-
+fn game_roots(instance: &Path) -> Vec<PathBuf> {
     let mut roots: Vec<_> = instance
         .ancestors()
         .take(5)
@@ -72,9 +92,15 @@ pub fn find(instance: &Path, name: Option<&str>, data_version: Option<i32>) -> O
         roots.push(app_data.join(".minecraft"));
         roots.push(app_data.join("PrismLauncher"));
     }
+    roots
+}
 
+pub fn find(instance: &Path, name: Option<&str>, data_version: Option<i32>) -> Option<PathBuf> {
+    if name.is_none() && data_version.is_none() {
+        return None;
+    }
     let mut candidates: Vec<_> = jar_paths(instance).collect();
-    for root in roots {
+    for root in game_roots(instance) {
         for versions in [
             root.join("versions"),
             root.join("libraries/com/mojang/minecraft"),
@@ -110,6 +136,126 @@ pub fn find(instance: &Path, name: Option<&str>, data_version: Option<i32>) -> O
         }
     }
     data_match
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LauncherVersion {
+    asset_index: Option<AssetIndexRef>,
+    assets: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AssetIndexRef {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct AssetIndex {
+    objects: HashMap<String, AssetObject>,
+}
+
+#[derive(Deserialize)]
+struct AssetObject {
+    hash: String,
+}
+
+fn safe_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(Component::Normal(part)) if part == name) && parts.next().is_none()
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(file: impl Read) -> Option<T> {
+    serde_json::from_reader(file.take(8 * 1024 * 1024)).ok()
+}
+
+fn language_from_assets(
+    instance: &Path,
+    jar: &Path,
+    version: Option<&str>,
+) -> Option<HashMap<String, String>> {
+    let mut roots = game_roots(instance);
+    roots.extend(jar.ancestors().skip(1).take(5).map(Path::to_path_buf));
+    let mut seen = HashSet::new();
+    roots.retain(|root| seen.insert(root.clone()));
+
+    let mut manifests = vec![jar.with_extension("json")];
+    if let Some(version) = version.filter(|version| safe_name(version)) {
+        for root in &roots {
+            manifests.push(
+                root.join("versions")
+                    .join(version)
+                    .join(format!("{version}.json")),
+            );
+            manifests.push(
+                root.join("meta/net.minecraft")
+                    .join(format!("{version}.json")),
+            );
+        }
+    }
+    for manifest in manifests {
+        let Some(manifest) = File::open(manifest)
+            .ok()
+            .and_then(read_json::<LauncherVersion>)
+        else {
+            continue;
+        };
+        let Some(id) = manifest
+            .asset_index
+            .map(|index| index.id)
+            .or(manifest.assets)
+            .filter(|id| safe_name(id))
+        else {
+            continue;
+        };
+        for root in &roots {
+            let assets = root.join("assets");
+            let Some(index) = File::open(assets.join("indexes").join(format!("{id}.json")))
+                .ok()
+                .and_then(read_json::<AssetIndex>)
+            else {
+                continue;
+            };
+            let Some(object) = index.objects.get("minecraft/lang/zh_cn.json") else {
+                continue;
+            };
+            let hash = &object.hash;
+            if hash.len() != 40 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                continue;
+            }
+            if let Some(language) = File::open(assets.join("objects").join(&hash[..2]).join(hash))
+                .ok()
+                .and_then(read_json)
+            {
+                return Some(language);
+            }
+        }
+    }
+    None
+}
+
+pub fn biome_names(
+    instance: &Path,
+    client_jar: &Path,
+    version: Option<&str>,
+) -> HashMap<String, String> {
+    let mut archive = File::open(client_jar)
+        .ok()
+        .and_then(|file| ZipArchive::new(file).ok());
+    let embedded = archive.as_mut().and_then(|archive| {
+        read_json::<HashMap<String, String>>(
+            archive.by_name("assets/minecraft/lang/zh_cn.json").ok()?,
+        )
+    });
+    let jar_id = archive
+        .as_mut()
+        .and_then(|archive| read_json::<JarVersion>(archive.by_name("version.json").ok()?)?.id);
+    embedded
+        .or_else(|| language_from_assets(instance, client_jar, jar_id.as_deref().or(version)))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(key, _)| key.starts_with("biome."))
+        .collect()
 }
 
 #[cfg(test)]
@@ -152,5 +298,40 @@ mod tests {
         );
         assert_eq!(find(&instance, None, Some(990_002)), Some(matching));
         assert_eq!(find(&instance, Some("test-version"), Some(990_003)), None);
+    }
+
+    #[test]
+    fn reads_chinese_biome_names_from_the_launcher_asset_index() {
+        let game = tempfile::tempdir().unwrap();
+        let version = game.path().join("versions/test");
+        let assets = game.path().join("assets");
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        fs::create_dir_all(&version).unwrap();
+        fs::create_dir_all(assets.join("indexes")).unwrap();
+        fs::create_dir_all(assets.join("objects/01")).unwrap();
+        let jar = version.join("test.jar");
+        zip::ZipWriter::new(fs::File::create(&jar).unwrap())
+            .finish()
+            .unwrap();
+        fs::write(
+            version.join("test.json"),
+            br#"{"assetIndex":{"id":"test-assets"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            assets.join("indexes/test-assets.json"),
+            format!(r#"{{"objects":{{"minecraft/lang/zh_cn.json":{{"hash":"{hash}"}}}}}}"#),
+        )
+        .unwrap();
+        fs::write(
+            assets.join("objects/01").join(hash),
+            r#"{"biome.minecraft.plains":"平原","block.minecraft.stone":"石头"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            biome_names(game.path(), &jar, Some("test")),
+            HashMap::from([("biome.minecraft.plains".to_owned(), "平原".to_owned())])
+        );
     }
 }

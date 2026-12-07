@@ -1,0 +1,502 @@
+use crate::saves::{level_path, read_level_bytes};
+use fastnbt::LongArray;
+use flate2::read::{GzDecoder, ZlibDecoder};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
+
+const CHUNK_SIDE: usize = 16;
+const COLUMN_COUNT: usize = CHUNK_SIDE * CHUNK_SIDE;
+const SECTOR_SIZE: u64 = 4096;
+const MAX_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct Chunk {
+    #[serde(rename = "yPos")]
+    bottom_section: i32,
+    #[serde(rename = "Status", alias = "status")]
+    status: Option<String>,
+    #[serde(rename = "Heightmaps", alias = "heightmaps", default)]
+    heightmaps: HashMap<String, LongArray>,
+    sections: Vec<Section>,
+}
+
+#[derive(Deserialize)]
+struct Section {
+    #[serde(rename = "Y")]
+    y: i8,
+    block_states: Option<Palette<BlockState>>,
+    biomes: Option<Palette<String>>,
+}
+
+#[derive(Deserialize)]
+struct Palette<T> {
+    palette: Vec<T>,
+    data: Option<LongArray>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BlockState {
+    Identifier(String),
+    WithProperties {
+        // Mixed NBT lists wrap plain IDs in a compound with an empty key.
+        #[serde(rename = "Name", alias = "id", alias = "")]
+        name: String,
+    },
+}
+
+impl BlockState {
+    fn name(&self) -> &str {
+        match self {
+            Self::Identifier(name) | Self::WithProperties { name } => name,
+        }
+    }
+}
+
+impl<T> Palette<T> {
+    fn get(&self, index: usize, min_bits: u32) -> Option<&T> {
+        if self.palette.len() == 1 {
+            return self.palette.first();
+        }
+        let bits = bits_for(self.palette.len().checked_sub(1)?).max(min_bits);
+        let data = self.data.as_ref()?;
+        self.palette.get(packed_value(data, bits, index)?)
+    }
+}
+
+fn bits_for(maximum: usize) -> u32 {
+    usize::BITS - maximum.leading_zeros()
+}
+
+fn packed_value(data: &[i64], bits: u32, index: usize) -> Option<usize> {
+    let entries_per_word = 64 / bits as usize;
+    let word = *data.get(index / entries_per_word)? as u64;
+    let shift = index % entries_per_word * bits as usize;
+    Some(((word >> shift) & ((1u64 << bits) - 1)) as usize)
+}
+
+impl Chunk {
+    fn section(&self, y: i32) -> Option<&Section> {
+        self.sections
+            .iter()
+            .find(|section| i32::from(section.y) == y)
+    }
+
+    fn surface_heights(&self) -> [Option<i32>; COLUMN_COUNT] {
+        let Some(top_section) = self
+            .sections
+            .iter()
+            .filter(|section| section.block_states.is_some() || section.biomes.is_some())
+            .map(|section| i32::from(section.y))
+            .max()
+        else {
+            return [None; COLUMN_COUNT];
+        };
+        // Section Y is a signed byte in this format.
+        if !(-128..=top_section).contains(&self.bottom_section) {
+            return [None; COLUMN_COUNT];
+        }
+        let bottom = self.bottom_section * 16;
+        let top = top_section * 16 + 15;
+        let bits = bits_for((top + 1 - bottom) as usize);
+        let entries_per_word = 64 / bits as usize;
+        let heightmap = self
+            .heightmaps
+            .get("WORLD_SURFACE")
+            .or_else(|| self.heightmaps.get("minecraft:world_surface"))
+            .filter(|data| data.len() == COLUMN_COUNT.div_ceil(entries_per_word));
+
+        std::array::from_fn(|column| {
+            let saved_surface = heightmap
+                .and_then(|data| packed_value(data, bits, column))
+                .filter(|height| *height <= (top + 1 - bottom) as usize)
+                .map(|height| bottom + height as i32 - 1);
+            let start = saved_surface.unwrap_or(top);
+            for section_y in (self.bottom_section..=start.div_euclid(16)).rev() {
+                let Some(states) = self
+                    .section(section_y)
+                    .and_then(|section| section.block_states.as_ref())
+                else {
+                    continue;
+                };
+                let section_bottom = section_y * 16;
+                for y in (section_bottom..=start.min(section_bottom + 15)).rev() {
+                    let index = (y - section_bottom) as usize * COLUMN_COUNT + column;
+                    if states.get(index, 4).is_some_and(|state| {
+                        !matches!(
+                            state.name(),
+                            "minecraft:air"
+                                | "minecraft:cave_air"
+                                | "minecraft:void_air"
+                                | "minecraft:short_grass"
+                                | "minecraft:tall_grass"
+                                | "minecraft:torch"
+                                | "minecraft:wall_torch"
+                                | "minecraft:glass"
+                                | "minecraft:glass_pane"
+                                | "minecraft:light"
+                                | "minecraft:barrier"
+                                | "minecraft:structure_void"
+                        )
+                    }) {
+                        return Some(y);
+                    }
+                }
+            }
+            // Fully generated air columns can still have saved biome samples.
+            Some(saved_surface.unwrap_or(bottom).max(bottom))
+        })
+    }
+
+    fn biome_at_sample(&self, [x, y, z]: [i32; 3]) -> Option<&str> {
+        let sections = self
+            .sections
+            .iter()
+            .filter(|section| section.biomes.is_some())
+            .map(|section| i32::from(section.y));
+        let lowest = sections.clone().min()? * 4;
+        let highest = sections.max()? * 4 + 3;
+        let y = y.clamp(lowest, highest);
+        let section = self.section(y.div_euclid(4))?;
+        let index = ((y.rem_euclid(4) * 4 + z.rem_euclid(4)) * 4 + x.rem_euclid(4)) as usize;
+        section.biomes.as_ref()?.get(index, 1).map(String::as_str)
+    }
+}
+
+fn read_chunk(region: &Path, chunk_x: i32, chunk_z: i32) -> Option<Chunk> {
+    let region_x = chunk_x.div_euclid(32);
+    let region_z = chunk_z.div_euclid(32);
+    let mut file = File::open(region.join(format!("r.{region_x}.{region_z}.mca"))).ok()?;
+    let index = chunk_x.rem_euclid(32) + chunk_z.rem_euclid(32) * 32;
+    file.seek(SeekFrom::Start(index as u64 * 4)).ok()?;
+    let mut location = [0; 4];
+    file.read_exact(&mut location).ok()?;
+    let sector = u32::from_be_bytes(location) >> 8;
+    let sector_count = u64::from(location[3]);
+    if sector < 2 || sector_count == 0 {
+        return None;
+    }
+
+    file.seek(SeekFrom::Start(u64::from(sector) * SECTOR_SIZE))
+        .ok()?;
+    let mut header = [0; 5];
+    file.read_exact(&mut header).ok()?;
+    let length = u64::from(u32::from_be_bytes(header[..4].try_into().ok()?));
+    if length == 0 || length + 4 > sector_count * SECTOR_SIZE {
+        return None;
+    }
+    let compressed: Box<dyn Read> = if header[4] & 0x80 != 0 {
+        if length != 1 {
+            return None;
+        }
+        let external = File::open(region.join(format!("c.{chunk_x}.{chunk_z}.mcc"))).ok()?;
+        if external.metadata().ok()?.len() > MAX_CHUNK_BYTES {
+            return None;
+        }
+        Box::new(external)
+    } else {
+        Box::new(file.take(length - 1))
+    };
+    let decompressed: Box<dyn Read> = match header[4] & 0x7f {
+        1 => Box::new(GzDecoder::new(compressed)),
+        2 => Box::new(ZlibDecoder::new(compressed)),
+        3 => compressed,
+        _ => return None,
+    };
+    let mut bytes = Vec::new();
+    decompressed
+        .take(MAX_CHUNK_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CHUNK_BYTES {
+        return None;
+    }
+    fastnbt::from_bytes(&bytes).ok()
+}
+
+#[derive(Deserialize)]
+struct GenerationSettings {
+    seed: i64,
+}
+
+#[derive(Deserialize)]
+struct SavedGenerationSettings {
+    data: GenerationSettings,
+}
+
+#[derive(Deserialize)]
+struct LegacyLevel {
+    #[serde(rename = "Data")]
+    data: LegacySeed,
+}
+
+#[derive(Deserialize)]
+struct LegacySeed {
+    #[serde(rename = "WorldGenSettings")]
+    settings: GenerationSettings,
+}
+
+fn biome_seed(world: &Path, level: &Path) -> Option<i64> {
+    let seed = read_level_bytes(&world.join("data/minecraft/world_gen_settings.dat"))
+        .ok()
+        .and_then(|bytes| fastnbt::from_bytes::<SavedGenerationSettings>(&bytes).ok())
+        .map(|file| file.data.seed)
+        .or_else(|| {
+            let bytes = read_level_bytes(level).ok()?;
+            let file: LegacyLevel = fastnbt::from_bytes(&bytes).ok()?;
+            Some(file.data.settings.seed)
+        })?;
+    let hash = Sha256::digest(seed.to_le_bytes());
+    Some(i64::from_le_bytes(hash[..8].try_into().ok()?))
+}
+
+fn next_seed(seed: i64, salt: i64) -> i64 {
+    seed.wrapping_mul(
+        seed.wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407),
+    )
+    .wrapping_add(salt)
+}
+
+// Select one of the eight saved samples using Java Edition's biome zoom seed.
+fn closest_sample(position: [i32; 3], seed: i64) -> [i32; 3] {
+    let shifted = position.map(|coordinate| coordinate - 2);
+    let base = shifted.map(|coordinate| coordinate.div_euclid(4));
+    let fraction = shifted.map(|coordinate| f64::from(coordinate.rem_euclid(4)) / 4.0);
+    let mut closest = base;
+    let mut nearest = f64::INFINITY;
+    for corner in 0..8 {
+        let step = [(corner >> 2) & 1, (corner >> 1) & 1, corner & 1];
+        let sample = std::array::from_fn(|axis| base[axis] + step[axis]);
+        let mut state = sample
+            .into_iter()
+            .cycle()
+            .take(6)
+            .fold(seed, |state, coordinate| {
+                next_seed(state, i64::from(coordinate))
+            });
+        let offsets: [f64; 3] = std::array::from_fn(|axis| {
+            let jitter = (((state >> 24).rem_euclid(1024) as f64) / 1024.0 - 0.5) * 0.9;
+            state = next_seed(state, seed);
+            fraction[axis] - f64::from(step[axis]) + jitter
+        });
+        let distance = offsets[2] * offsets[2] + offsets[1] * offsets[1] + offsets[0] * offsets[0];
+        if distance < nearest {
+            nearest = distance;
+            closest = sample;
+        }
+    }
+    closest
+}
+
+fn sample_biome<'a>(
+    chunks: &'a mut HashMap<(i32, i32), Option<Chunk>>,
+    region: &Path,
+    sample: [i32; 3],
+) -> Option<&'a str> {
+    let chunk_x = sample[0].div_euclid(4);
+    let chunk_z = sample[2].div_euclid(4);
+    chunks
+        .entry((chunk_x, chunk_z))
+        .or_insert_with(|| read_chunk(region, chunk_x, chunk_z))
+        .as_ref()?
+        .biome_at_sample(sample)
+}
+
+pub fn read_surface_biomes(
+    instance: &Path,
+    save_folder: &str,
+    chunk_x: i32,
+    chunk_z: i32,
+) -> Option<Vec<Option<String>>> {
+    if !(-1_875_001..=1_875_000).contains(&chunk_x) || !(-1_875_001..=1_875_000).contains(&chunk_z)
+    {
+        return None;
+    }
+    let level = level_path(instance, save_folder).ok()?;
+    let world = level.parent()?;
+    let modern_region = world.join("dimensions/minecraft/overworld/region");
+    let region = if modern_region.is_dir() {
+        modern_region
+    } else {
+        world.join("region")
+    };
+    let chunk = read_chunk(&region, chunk_x, chunk_z)?;
+    if chunk
+        .status
+        .as_deref()
+        .is_some_and(|status| !matches!(status, "full" | "minecraft:full"))
+    {
+        return None;
+    }
+    let heights = chunk.surface_heights();
+    let seed = biome_seed(world, &level);
+    let mut chunks = HashMap::from([((chunk_x, chunk_z), Some(chunk))]);
+    Some(
+        heights
+            .into_iter()
+            .enumerate()
+            .map(|(column, height)| {
+                let y = height?;
+                let x = chunk_x * 16 + (column % CHUNK_SIDE) as i32;
+                let z = chunk_z * 16 + (column / CHUNK_SIDE) as i32;
+                let direct = [x.div_euclid(4), y.div_euclid(4), z.div_euclid(4)];
+                let nearest = seed.map_or(direct, |seed| closest_sample([x, y, z], seed));
+                if let Some(biome) = sample_biome(&mut chunks, &region, nearest) {
+                    return Some(biome.to_owned());
+                }
+                sample_biome(&mut chunks, &region, direct).map(str::to_owned)
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fastnbt::Value;
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::{fs, io::Write};
+
+    fn compound<const N: usize>(fields: [(&str, Value); N]) -> Value {
+        Value::Compound(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn reads_mixed_block_state_palettes() {
+        let nbt = compound([(
+            "palette",
+            Value::List(vec![
+                compound([("", Value::String("minecraft:air".into()))]),
+                compound([
+                    ("id", Value::String("minecraft:oak_stairs".into())),
+                    (
+                        "properties",
+                        compound([("facing", Value::String("east".into()))]),
+                    ),
+                ]),
+            ]),
+        )]);
+        let bytes = fastnbt::to_bytes(&nbt).unwrap();
+        let palette: Palette<BlockState> = fastnbt::from_bytes(&bytes).unwrap();
+        assert_eq!(palette.palette[0].name(), "minecraft:air");
+        assert_eq!(palette.palette[1].name(), "minecraft:oak_stairs");
+    }
+
+    #[test]
+    fn air_columns_use_saved_biomes_at_the_bottom_of_the_world() {
+        let chunk = Chunk {
+            bottom_section: -4,
+            status: Some("minecraft:full".into()),
+            heightmaps: HashMap::from([(
+                "WORLD_SURFACE".into(),
+                LongArray::new(vec![0; COLUMN_COUNT.div_ceil(7)]),
+            )]),
+            sections: (-4..12)
+                .map(|y| Section {
+                    y,
+                    block_states: Some(Palette {
+                        palette: vec![BlockState::Identifier("minecraft:air".into())],
+                        data: None,
+                    }),
+                    biomes: Some(Palette {
+                        palette: vec!["minecraft:warm_ocean".into()],
+                        data: None,
+                    }),
+                })
+                .collect(),
+        };
+        assert_eq!(chunk.surface_heights(), [Some(-64); COLUMN_COUNT]);
+        assert_eq!(
+            chunk.biome_at_sample([0, -16, 0]),
+            Some("minecraft:warm_ocean")
+        );
+    }
+
+    #[test]
+    fn reads_surface_biomes_from_a_negative_chunk_and_hides_missing_data() {
+        let game = tempfile::tempdir().unwrap();
+        let region = game
+            .path()
+            .join("saves/Example/dimensions/minecraft/overworld/region");
+        fs::create_dir_all(&region).unwrap();
+        let names = ["minecraft:plains", "minecraft:river"];
+        let section = |y, surface| {
+            let state = if surface {
+                Value::String("minecraft:stone".into())
+            } else {
+                compound([("Name", Value::String("minecraft:glass".into()))])
+            };
+            compound([
+                ("Y", Value::Byte(y)),
+                (
+                    "block_states",
+                    compound([("palette", Value::List(vec![state]))]),
+                ),
+                (
+                    "biomes",
+                    compound([
+                        (
+                            "palette",
+                            Value::List(names.map(|name| Value::String(name.into())).into()),
+                        ),
+                        (
+                            "data",
+                            Value::LongArray(LongArray::new(vec![if surface {
+                                0xaaaa_aaaa_aaaa_aaaau64 as i64
+                            } else {
+                                -1
+                            }])),
+                        ),
+                    ]),
+                ),
+            ])
+        };
+        // First available block is above the glass section at Y=16 (32 relative to the bottom).
+        let heights_per_word = (0..10).fold(0, |word, index| word | (32i64 << (6 * index)));
+        let heightmap = LongArray::new(vec![heights_per_word; COLUMN_COUNT.div_ceil(10)]);
+        let chunk = compound([
+            ("yPos", Value::Int(-1)),
+            ("Status", Value::String("minecraft:full".into())),
+            (
+                "Heightmaps",
+                compound([("WORLD_SURFACE", Value::LongArray(heightmap))]),
+            ),
+            (
+                "sections",
+                Value::List(vec![section(-1, true), section(0, false)]),
+            ),
+        ]);
+
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(&fastnbt::to_bytes(&chunk).unwrap())
+            .unwrap();
+        let payload = encoder.finish().unwrap();
+        let mut region_data = vec![0; 8192];
+        region_data[124..128].copy_from_slice(&[0, 0, 2, 1]);
+        region_data.extend_from_slice(&(payload.len() as u32 + 1).to_be_bytes());
+        region_data.push(2);
+        region_data.extend_from_slice(&payload);
+        region_data.resize(12288, 0);
+        fs::write(region.join("r.-1.0.mca"), region_data).unwrap();
+
+        let biomes = read_surface_biomes(game.path(), "Example", -1, 0).unwrap();
+        assert_eq!(biomes.len(), COLUMN_COUNT);
+        assert_eq!(biomes[0].as_deref(), Some(names[0]));
+        assert_eq!(biomes[4].as_deref(), Some(names[1]));
+        assert_eq!(biomes[8].as_deref(), Some(names[0]));
+        assert_eq!(read_surface_biomes(game.path(), "Example", -2, 0), None);
+    }
+}

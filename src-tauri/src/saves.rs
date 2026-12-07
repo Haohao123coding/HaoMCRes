@@ -50,7 +50,6 @@ pub struct SaveDetails {
     name: Option<String>,
     version: Option<String>,
     data_version: Option<i32>,
-    client_jar_path: Option<PathBuf>,
     game_mode: Option<i32>,
     difficulty: String,
     hardcore: bool,
@@ -60,14 +59,6 @@ pub struct SaveDetails {
     time_ticks: String,
     last_played: Option<i64>,
     was_modded: bool,
-}
-
-impl SaveDetails {
-    fn with_client_jar(mut self, instance_path: &Path) -> Self {
-        self.client_jar_path =
-            crate::client_jar::find(instance_path, self.version.as_deref(), self.data_version);
-        self
-    }
 }
 
 #[derive(Serialize)]
@@ -174,7 +165,7 @@ pub fn list_saves(instance_path: &Path) -> io::Result<Vec<SaveSummary>> {
     Ok(saves)
 }
 
-fn level_path(instance_path: &Path, save_folder: &str) -> io::Result<PathBuf> {
+pub(crate) fn level_path(instance_path: &Path, save_folder: &str) -> io::Result<PathBuf> {
     let mut components = Path::new(save_folder).components();
     if !matches!(components.next(), Some(Component::Normal(name)) if name == save_folder)
         || components.next().is_some()
@@ -191,7 +182,7 @@ fn level_path(instance_path: &Path, save_folder: &str) -> io::Result<PathBuf> {
         .join("level.dat"))
 }
 
-fn read_level_bytes(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn read_level_bytes(path: &Path) -> io::Result<Vec<u8>> {
     let level_file = fs::File::open(path)?;
     let mut level_bytes = Vec::new();
     GzDecoder::new(level_file)
@@ -214,7 +205,7 @@ fn parse_level(bytes: &[u8]) -> io::Result<LevelFile> {
 pub fn read_save_details(instance_path: &Path, save_folder: &str) -> io::Result<SaveDetails> {
     let level_bytes = read_level_bytes(&level_path(instance_path, save_folder)?)?;
     let LevelFile { data } = parse_level(&level_bytes)?;
-    Ok(save_details(data).with_client_jar(instance_path))
+    Ok(save_details(data))
 }
 
 fn save_details(data: LevelData) -> SaveDetails {
@@ -233,7 +224,6 @@ fn save_details(data: LevelData) -> SaveDetails {
         name: data.level_name,
         version: data.version.and_then(|version| version.name),
         data_version: data.data_version,
-        client_jar_path: None,
         game_mode: data.game_type,
         difficulty,
         hardcore: settings.hardcore.or(data.hardcore).unwrap_or_default() != 0,
@@ -379,8 +369,7 @@ pub fn edit_save(
     };
 
     if original[range.clone()] == replacement {
-        drop(_guard);
-        return Ok(save_details(data).with_client_jar(instance_path));
+        return Ok(save_details(data));
     }
     let updated_size = original.len() - range.len() + replacement.len();
     if updated_size as u64 > MAX_LEVEL_DATA_SIZE {
@@ -409,8 +398,7 @@ pub fn edit_save(
         ));
     }
     temporary.persist(&path).map_err(|error| error.error)?;
-    drop(_guard);
-    Ok(details.with_client_jar(instance_path))
+    Ok(details)
 }
 
 #[cfg(test)]

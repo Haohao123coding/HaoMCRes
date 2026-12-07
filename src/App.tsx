@@ -36,7 +36,6 @@ type SaveDetails = {
   name: string | null;
   version: string | null;
   dataVersion: number | null;
-  clientJarPath: string | null;
   gameMode: number | null;
   difficulty: string;
   hardcore: boolean;
@@ -51,6 +50,11 @@ type SaveDetails = {
   timeTicks: string;
   lastPlayed: number | null;
   wasModded: boolean;
+};
+
+type SaveClientResources = {
+  clientJarPath: string | null;
+  biomeNames: Record<string, string>;
 };
 
 type SelectedResource = {
@@ -152,17 +156,37 @@ function SaveSelect({ label, value, options, unknownLabel = value, disabled, onC
   );
 }
 
-function SaveInfo({ details, folder, onEdit, showDebugInfo }: {
+function SaveInfo({ details, folder, instancePath, onEdit, showDebugInfo }: {
   details: SaveDetails;
   folder: string;
+  instancePath: string;
   onEdit: (edit: SaveEdit) => Promise<void>;
   showDebugInfo: boolean;
 }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const version = details.version || (details.dataVersion === null
+  const [mapOpen, setMapOpen] = useState(false);
+  const [clientResources, setClientResources] = useState<SaveClientResources>();
+  const { version: saveVersion, dataVersion } = details;
+  const version = saveVersion || (dataVersion === null
     ? "未知"
-    : `数据版本 ${details.dataVersion}`);
+    : `数据版本 ${dataVersion}`);
+  const needsClientResources = mapOpen || showDebugInfo;
+  const hasClientResources = clientResources !== undefined;
+
+  useEffect(() => {
+    if (!needsClientResources || hasClientResources) return;
+
+    let active = true;
+    void invoke<SaveClientResources>("read_save_client_resources", {
+      instancePath,
+      version: saveVersion,
+      dataVersion,
+    }).catch(() => ({ clientJarPath: null, biomeNames: {} })).then((resources) => {
+      if (active) setClientResources(resources);
+    });
+    return () => { active = false; };
+  }, [instancePath, saveVersion, dataVersion, needsClientResources, hasClientResources]);
 
   async function save(edit: SaveEdit) {
     setSaving(true);
@@ -270,7 +294,7 @@ function SaveInfo({ details, folder, onEdit, showDebugInfo }: {
     fields.push(
       <Fragment key="client-jar">
         <dt>原版 JAR 路径</dt>
-        <dd>{details.clientJarPath ?? "未找到"}</dd>
+        <dd>{clientResources ? (clientResources.clientJarPath ?? "未找到") : "正在查找…"}</dd>
       </Fragment>,
     );
   }
@@ -284,7 +308,15 @@ function SaveInfo({ details, folder, onEdit, showDebugInfo }: {
       </div>
       {saving && <p role="status">正在保存存档设置…</p>}
       {error && <p role="alert">保存失败。{error}</p>}
-      <SaveMap spawnX={details.spawn.pos[0]} spawnZ={details.spawn.pos[2]} />
+      <SaveMap
+        spawnX={details.spawn.pos[0]}
+        spawnZ={details.spawn.pos[2]}
+        instancePath={instancePath}
+        saveFolder={folder}
+        biomeNames={clientResources?.biomeNames}
+        open={mapOpen}
+        onOpenChange={setMapOpen}
+      />
     </>
   );
 }
@@ -552,7 +584,7 @@ function ResourceInfo({ selection, instancePath, onEditSave, onRenameSchematic, 
   if (details === null) {
     return <p role="alert">无法读取该存档的 level.dat。</p>;
   }
-  return <SaveInfo details={details} folder={item.name} onEdit={onEditSave} showDebugInfo={showDebugInfo} />;
+  return <SaveInfo details={details} folder={item.name} instancePath={instancePath} onEdit={onEditSave} showDebugInfo={showDebugInfo} />;
 }
 
 function App() {

@@ -1,4 +1,5 @@
 mod client_jar;
+mod map_biomes;
 mod mods;
 mod nbt;
 mod resources;
@@ -117,6 +118,42 @@ async fn read_save_details(
 }
 
 #[tauri::command]
+async fn read_save_client_resources(
+    instance_path: String,
+    version: Option<String>,
+    data_version: Option<i32>,
+) -> Result<client_jar::ClientResources, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        client_jar::read_resources(
+            std::path::Path::new(&instance_path),
+            version.as_deref(),
+            data_version,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn read_map_biomes(
+    instance_path: String,
+    save_folder: String,
+    chunk_x: i32,
+    chunk_z: i32,
+) -> Result<Option<Vec<Option<String>>>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        map_biomes::read_surface_biomes(
+            std::path::Path::new(&instance_path),
+            &save_folder,
+            chunk_x,
+            chunk_z,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn edit_save(
     instance_path: String,
     save_folder: String,
@@ -151,6 +188,8 @@ pub fn run() {
             set_schematic_author,
             read_schematic_details,
             read_save_details,
+            read_save_client_resources,
+            read_map_biomes,
             edit_save
         ])
         .run(tauri::generate_context!())
