@@ -1,7 +1,7 @@
 use crate::saves::{level_path, read_level_bytes};
 use fastnbt::LongArray;
 use flate2::read::{GzDecoder, ZlibDecoder};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -14,6 +14,19 @@ const CHUNK_SIDE: usize = 16;
 const COLUMN_COUNT: usize = CHUNK_SIDE * CHUNK_SIDE;
 const SECTOR_SIZE: u64 = 4096;
 const MAX_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapChunkSurface {
+    biomes: Vec<Option<String>>,
+    grass_columns: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SurfaceColumn {
+    y: i32,
+    is_grass: bool,
+}
 
 #[derive(Deserialize)]
 struct Chunk {
@@ -88,7 +101,7 @@ impl Chunk {
             .find(|section| i32::from(section.y) == y)
     }
 
-    fn surface_heights(&self) -> [Option<i32>; COLUMN_COUNT] {
+    fn surface_columns(&self) -> [Option<SurfaceColumn>; COLUMN_COUNT] {
         let Some(top_section) = self
             .sections
             .iter()
@@ -128,29 +141,36 @@ impl Chunk {
                 let section_bottom = section_y * 16;
                 for y in (section_bottom..=start.min(section_bottom + 15)).rev() {
                     let index = (y - section_bottom) as usize * COLUMN_COUNT + column;
-                    if states.get(index, 4).is_some_and(|state| {
-                        !matches!(
-                            state.name(),
-                            "minecraft:air"
-                                | "minecraft:cave_air"
-                                | "minecraft:void_air"
-                                | "minecraft:short_grass"
-                                | "minecraft:tall_grass"
-                                | "minecraft:torch"
-                                | "minecraft:wall_torch"
-                                | "minecraft:glass"
-                                | "minecraft:glass_pane"
-                                | "minecraft:light"
-                                | "minecraft:barrier"
-                                | "minecraft:structure_void"
-                        )
-                    }) {
-                        return Some(y);
+                    let Some(block) = states.get(index, 4).map(BlockState::name) else {
+                        continue;
+                    };
+                    if !matches!(
+                        block,
+                        "minecraft:air"
+                            | "minecraft:cave_air"
+                            | "minecraft:void_air"
+                            | "minecraft:short_grass"
+                            | "minecraft:tall_grass"
+                            | "minecraft:torch"
+                            | "minecraft:wall_torch"
+                            | "minecraft:glass"
+                            | "minecraft:glass_pane"
+                            | "minecraft:light"
+                            | "minecraft:barrier"
+                            | "minecraft:structure_void"
+                    ) {
+                        return Some(SurfaceColumn {
+                            y,
+                            is_grass: block == "minecraft:grass_block",
+                        });
                     }
                 }
             }
             // Fully generated air columns can still have saved biome samples.
-            Some(saved_surface.unwrap_or(bottom).max(bottom))
+            Some(SurfaceColumn {
+                y: saved_surface.unwrap_or(bottom).max(bottom),
+                is_grass: false,
+            })
         })
     }
 
@@ -309,12 +329,12 @@ fn sample_biome<'a>(
         .biome_at_sample(sample)
 }
 
-pub fn read_surface_biomes(
+pub fn read_map_surface(
     instance: &Path,
     save_folder: &str,
     chunk_x: i32,
     chunk_z: i32,
-) -> Option<Vec<Option<String>>> {
+) -> Option<MapChunkSurface> {
     if !(-1_875_001..=1_875_000).contains(&chunk_x) || !(-1_875_001..=1_875_000).contains(&chunk_z)
     {
         return None;
@@ -335,26 +355,32 @@ pub fn read_surface_biomes(
     {
         return None;
     }
-    let heights = chunk.surface_heights();
+    let surface = chunk.surface_columns();
     let seed = biome_seed(world, &level);
     let mut chunks = HashMap::from([((chunk_x, chunk_z), Some(chunk))]);
-    Some(
-        heights
-            .into_iter()
-            .enumerate()
-            .map(|(column, height)| {
-                let y = height?;
-                let x = chunk_x * 16 + (column % CHUNK_SIDE) as i32;
-                let z = chunk_z * 16 + (column / CHUNK_SIDE) as i32;
-                let direct = [x.div_euclid(4), y.div_euclid(4), z.div_euclid(4)];
-                let nearest = seed.map_or(direct, |seed| closest_sample([x, y, z], seed));
-                if let Some(biome) = sample_biome(&mut chunks, &region, nearest) {
-                    return Some(biome.to_owned());
-                }
-                sample_biome(&mut chunks, &region, direct).map(str::to_owned)
-            })
-            .collect(),
-    )
+    let mut grass_columns = Vec::new();
+    let biomes = surface
+        .into_iter()
+        .enumerate()
+        .map(|(column, surface)| {
+            let SurfaceColumn { y, is_grass } = surface?;
+            if is_grass {
+                grass_columns.push(column as u8);
+            }
+            let x = chunk_x * 16 + (column % CHUNK_SIDE) as i32;
+            let z = chunk_z * 16 + (column / CHUNK_SIDE) as i32;
+            let direct = [x.div_euclid(4), y.div_euclid(4), z.div_euclid(4)];
+            let nearest = seed.map_or(direct, |seed| closest_sample([x, y, z], seed));
+            if let Some(biome) = sample_biome(&mut chunks, &region, nearest) {
+                return Some(biome.to_owned());
+            }
+            sample_biome(&mut chunks, &region, direct).map(str::to_owned)
+        })
+        .collect();
+    Some(MapChunkSurface {
+        biomes,
+        grass_columns,
+    })
 }
 
 #[cfg(test)]
@@ -417,7 +443,13 @@ mod tests {
                 })
                 .collect(),
         };
-        assert_eq!(chunk.surface_heights(), [Some(-64); COLUMN_COUNT]);
+        assert_eq!(
+            chunk.surface_columns(),
+            [Some(SurfaceColumn {
+                y: -64,
+                is_grass: false
+            }); COLUMN_COUNT]
+        );
         assert_eq!(
             chunk.biome_at_sample([0, -16, 0]),
             Some("minecraft:warm_ocean")
@@ -433,17 +465,33 @@ mod tests {
         fs::create_dir_all(&region).unwrap();
         let names = ["minecraft:plains", "minecraft:river"];
         let section = |y, surface| {
-            let state = if surface {
-                Value::String("minecraft:stone".into())
+            let states = if surface {
+                let mut data = vec![0; 256];
+                data[240] = 1;
+                data[224] = 1 << 4;
+                data[255] = 1 << 60;
+                compound([
+                    (
+                        "palette",
+                        Value::List(vec![
+                            Value::String("minecraft:stone".into()),
+                            Value::String("minecraft:grass_block".into()),
+                        ]),
+                    ),
+                    ("data", Value::LongArray(LongArray::new(data))),
+                ])
             } else {
-                compound([("Name", Value::String("minecraft:glass".into()))])
+                compound([(
+                    "palette",
+                    Value::List(vec![compound([(
+                        "Name",
+                        Value::String("minecraft:glass".into()),
+                    )])]),
+                )])
             };
             compound([
                 ("Y", Value::Byte(y)),
-                (
-                    "block_states",
-                    compound([("palette", Value::List(vec![state]))]),
-                ),
+                ("block_states", states),
                 (
                     "biomes",
                     compound([
@@ -492,11 +540,13 @@ mod tests {
         region_data.resize(12288, 0);
         fs::write(region.join("r.-1.0.mca"), region_data).unwrap();
 
-        let biomes = read_surface_biomes(game.path(), "Example", -1, 0).unwrap();
+        let map = read_map_surface(game.path(), "Example", -1, 0).unwrap();
+        let biomes = map.biomes;
         assert_eq!(biomes.len(), COLUMN_COUNT);
         assert_eq!(biomes[0].as_deref(), Some(names[0]));
         assert_eq!(biomes[4].as_deref(), Some(names[1]));
         assert_eq!(biomes[8].as_deref(), Some(names[0]));
-        assert_eq!(read_surface_biomes(game.path(), "Example", -2, 0), None);
+        assert_eq!(map.grass_columns, [0, 255]);
+        assert_eq!(read_map_surface(game.path(), "Example", -2, 0), None);
     }
 }

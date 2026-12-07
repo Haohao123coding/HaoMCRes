@@ -2,15 +2,16 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 
 export type MapChunk = { x: number; z: number; key: string };
-type BiomeChunk = (string | null)[] | null;
+export type MapChunkSurface = { biomes: (string | null)[]; grassColumns: number[] };
+export const chunkSide = 16;
 
 const concurrentReads = 3;
 const maxCachedChunks = 1024;
 
-export function useMapBiomeChunks(instancePath: string, saveFolder: string, open: boolean, visible: MapChunk[]) {
-  const cache = useRef(new Map<string, BiomeChunk>());
-  const pending = useRef(new Map<string, Promise<BiomeChunk>>());
-  const [chunks, setChunks] = useState<ReadonlyMap<string, BiomeChunk>>(() => new Map());
+export function useMapChunks(instancePath: string, saveFolder: string, open: boolean, visible: MapChunk[]) {
+  const cache = useRef(new Map<string, MapChunkSurface | null>());
+  const pending = useRef(new Map<string, Promise<MapChunkSurface | null>>());
+  const [chunks, setChunks] = useState<ReadonlyMap<string, MapChunkSurface | null>>(() => new Map());
 
   useEffect(() => {
     const cached = cache.current;
@@ -49,13 +50,13 @@ export function useMapBiomeChunks(instancePath: string, saveFolder: string, open
           }
           let request = requests.get(chunk.key);
           if (!request) {
-            request = invoke<BiomeChunk>("read_map_biomes", {
+            request = invoke<MapChunkSurface | null>("read_map_surface", {
               instancePath,
               saveFolder,
               chunkX: chunk.x,
               chunkZ: chunk.z,
             }).catch(() => null).then((data) => {
-              if (!data?.some((biome) => biome !== null)) return null;
+              if (!data) return null;
               // Keep successful reads even if the viewport moved before they finished.
               cached.set(chunk.key, data);
               return data;

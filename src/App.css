@@ -331,11 +331,20 @@ body {
   background: rgb(0 0 0 / 78%);
 }
 
+.save-map-terrain,
 .save-map-loading-layer {
   position: absolute;
   inset: 0;
-  overflow: hidden;
   pointer-events: none;
+}
+
+.save-map-terrain {
+  width: 100%;
+  height: 100%;
+}
+
+.save-map-loading-layer {
+  overflow: hidden;
 }
 
 .save-map-tile-spinner {

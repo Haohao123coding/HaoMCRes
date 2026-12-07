@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
-import { type MapChunk, useMapBiomeChunks } from "./useMapBiomeChunks";
+import SaveMapTerrain from "./SaveMapTerrain";
+import { chunkSide, type MapChunk, useMapChunks } from "./useMapChunks";
 
 type MapPoint = { x: number; z: number };
 
 const initialBlockSize = 16;
 const minBlockSize = 2;
 const maxBlockSize = 128;
-const chunkSide = 16;
 const keyboardSteps = new Map<string, MapPoint>([
   ["ArrowLeft", { x: -1, z: 0 }],
   ["ArrowRight", { x: 1, z: 0 }],
@@ -163,14 +163,14 @@ export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biom
     const distance = (chunk: MapChunk) => (chunk.x - centerX) ** 2 + (chunk.z - centerZ) ** 2;
     return tiles.sort((left, right) => distance(left) - distance(right));
   }, [size.width, size.height, minX, maxX, minZ, maxZ]);
-  const biomeChunks = useMapBiomeChunks(instancePath, saveFolder, open, visibleChunks);
+  const mapChunks = useMapChunks(instancePath, saveFolder, open, visibleChunks);
   const chunkX = Math.floor(x / chunkSide);
   const chunkZ = Math.floor(z / chunkSide);
   const chunkKey = `${chunkX},${chunkZ}`;
-  const chunk = biomeChunks.get(chunkKey);
+  const chunk = mapChunks.get(chunkKey);
   const localX = x - chunkX * chunkSide;
   const localZ = z - chunkZ * chunkSide;
-  const biome = chunk?.[localZ * chunkSide + localX];
+  const biome = chunk?.biomes[localZ * chunkSide + localX];
   const biomeName = biome && biomeNames ? (biomeNames[`biome.${biome.replace(/[:/]/g, ".")}`] || biome) : null;
 
   // The repeated texture is two blocks wide. Shift by one block for odd world parity.
@@ -198,8 +198,19 @@ export default function SaveMap({ spawnX, spawnZ, instancePath, saveFolder, biom
         onKeyDown={panWithKeyboard}
       >
         {open && (
+          <SaveMapTerrain
+            width={size.width}
+            height={size.height}
+            blockSize={blockSize}
+            worldX={worldX}
+            worldZ={worldZ}
+            visible={visibleChunks}
+            chunks={mapChunks}
+          />
+        )}
+        {open && (
           <div className="save-map-loading-layer" aria-hidden="true">
-            {visibleChunks.filter((tile) => !biomeChunks.has(tile.key)).map((tile) => (
+            {visibleChunks.filter((tile) => !mapChunks.has(tile.key)).map((tile) => (
               <span
                 className="save-map-tile-spinner"
                 key={tile.key}

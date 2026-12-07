@@ -135,14 +135,14 @@ async fn read_save_client_resources(
 }
 
 #[tauri::command]
-async fn read_map_biomes(
+async fn read_map_surface(
     instance_path: String,
     save_folder: String,
     chunk_x: i32,
     chunk_z: i32,
-) -> Result<Option<Vec<Option<String>>>, String> {
+) -> Result<Option<map_biomes::MapChunkSurface>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        map_biomes::read_surface_biomes(
+        map_biomes::read_map_surface(
             std::path::Path::new(&instance_path),
             &save_folder,
             chunk_x,
@@ -189,7 +189,7 @@ pub fn run() {
             read_schematic_details,
             read_save_details,
             read_save_client_resources,
-            read_map_biomes,
+            read_map_surface,
             edit_save
         ])
         .run(tauri::generate_context!())
