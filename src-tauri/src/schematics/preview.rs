@@ -31,6 +31,7 @@ pub struct SchematicPreview {
     // Same layout, but measured in half-block units and sampled with cropped tiles.
     half_faces: Vec<[i32; 7]>,
     model_faces: Vec<ModelFace>,
+    has_missing_textures: bool,
     textures: TextureAtlas,
     texture_source: Option<TextureSource>,
 }
@@ -72,6 +73,8 @@ struct TextureAtlas {
     indices: HashMap<TextureTile, u32>,
     #[serde(skip)]
     quarters: HashMap<(u32, usize, usize), u32>,
+    #[serde(skip)]
+    missing_quarters: [Option<u32>; 2],
 }
 
 impl TextureAtlas {
@@ -88,6 +91,7 @@ impl TextureAtlas {
             modes: vec![0],
             indices: HashMap::from([(missing, 0)]),
             quarters: HashMap::new(),
+            missing_quarters: [None; 2],
         }
     }
 
@@ -98,7 +102,6 @@ impl TextureAtlas {
         if self.modes.len() == MAX_TEXTURES {
             return 0;
         }
-        let id = self.modes.len() as u32;
         let mode = if tile.iter().all(|pixel| pixel & 255 == 255) {
             0
         } else if tile.iter().all(|pixel| pixel & 255 == 0) {
@@ -108,13 +111,36 @@ impl TextureAtlas {
         } else {
             1
         };
-        self.pixels.extend(tile);
-        self.modes.push(mode);
+        let id = self.append(tile, mode);
         self.indices.insert(tile, id);
         id
     }
 
+    fn append(&mut self, tile: TextureTile, mode: u8) -> u32 {
+        let id = self.modes.len() as u32;
+        self.pixels.extend(tile);
+        self.modes.push(mode);
+        id
+    }
+
+    fn is_missing(&self, material: u32) -> bool {
+        material == 0 || self.missing_quarters.contains(&Some(material))
+    }
+
     fn quarter(&mut self, material: u32, u: usize, v: usize) -> u32 {
+        if material == 0 {
+            let color = u ^ v;
+            if let Some(id) = self.missing_quarters[color] {
+                return id;
+            }
+            if self.modes.len() == MAX_TEXTURES {
+                return 0;
+            }
+            // Keep these IDs distinct from ordinary solid black and magenta textures.
+            let id = self.append([self.pixels[v * 8 * 16 + u * 8]; TILE_PIXELS], 0);
+            self.missing_quarters[color] = Some(id);
+            return id;
+        }
         let key = (material, u, v);
         if let Some(&texture) = self.quarters.get(&key) {
             return texture;
@@ -578,6 +604,7 @@ fn mesh(
         faces: Vec::new(),
         half_faces: Vec::new(),
         model_faces: Vec::new(),
+        has_missing_textures: false,
         textures: TextureAtlas::new(),
         texture_source: None,
     };
@@ -793,6 +820,13 @@ fn mesh(
         }
     }
     fluids::emit(grid, &appearances, assets.as_mut(), &mut preview)?;
+    preview.has_missing_textures = preview
+        .faces
+        .iter()
+        .chain(&preview.half_faces)
+        .map(|face| face[6] as u32)
+        .chain(preview.model_faces.iter().map(|face| face.material))
+        .any(|material| preview.textures.is_missing(material));
     Ok(preview)
 }
 
@@ -968,6 +1002,21 @@ mod tests {
 
     fn occupied(grid: &BlockGrid) -> Vec<bool> {
         grid.cells.iter().map(|&cell| cell != 0).collect()
+    }
+
+    #[test]
+    fn missing_textures_are_reported_only_when_used_by_preview_faces() {
+        let mut grid = BlockGrid::new([1, 1, 1]).unwrap();
+        assert!(!mesh(&grid, None).unwrap().has_missing_textures);
+        let slab = grid.register(parse_state("minecraft:oak_slab[type=bottom]".into()));
+        grid.insert([0, 0, 0], slab);
+        let preview = mesh(&grid, None).unwrap();
+        assert!(preview.has_missing_textures);
+        assert!(preview.half_faces.iter().all(|face| face[6] != 0));
+        let mut atlas = TextureAtlas::new();
+        let black = atlas.register([0x000000ff; TILE_PIXELS]);
+        assert_ne!(atlas.quarter(0, 0, 0), black);
+        assert!(!atlas.is_missing(black));
     }
 
     #[test]

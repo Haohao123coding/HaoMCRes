@@ -16,6 +16,7 @@ export type SchematicMesh = {
   faces: Face[];
   halfFaces: Face[];
   modelFaces: ModelFace[];
+  hasMissingTextures: boolean;
   textures: { pixels: number[]; modes: number[] };
   textureSource: { version: string; fallback: boolean } | null;
 };

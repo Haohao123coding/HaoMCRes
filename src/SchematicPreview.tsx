@@ -8,7 +8,7 @@ type Size = { width: number; height: number };
 type Project = (point: Vector) => { x: number; y: number; depth: number };
 
 const initialView: View = { yaw: Math.PI / 4, pitch: Math.PI / 6, zoom: 1, panX: 0, panY: 0 };
-const pitchLimit = Math.PI * 0.45;
+const pitchLimit = Math.PI / 2;
 const keyboardRotation = Math.PI / 18;
 const arrowDirections = new Map<string, readonly [number, number]>([
   ["ArrowLeft", [-1, 0]],
@@ -269,6 +269,7 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
       <div className="resource-preview-controls">
         <button type="button" onClick={() => setView(initialView)}>重置视角</button>
         {!hasFaces && <span>没有可显示的方块</span>}
+        {preview.hasMissingTextures && <span role="status">有方块纹理错误</span>}
         {hasFaces && (
           <span>{preview.textureSource
             ? `纹理版本 ${preview.textureSource.version}${preview.textureSource.fallback ? "（回退）" : ""}`
