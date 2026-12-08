@@ -335,10 +335,14 @@ fn model_quads(
                 let original_uv = element.default_uv(direction);
                 let uv = face.uv.unwrap_or(original_uv);
                 let tile = model.texture(&face.texture).and_then(|id| {
-                    let tint = Tint::for_face(block.name(), face.tint_index)
-                        .map_or(0xffffff, |tint| {
-                            archive.biome_tint("minecraft:plains", tint, 0, 0)
-                        });
+                    // Preview redstone wire at signal strength zero, regardless of its saved power.
+                    let tint = match (block.name(), face.tint_index) {
+                        ("minecraft:redstone_wire" | "redstone_wire", Some(0)) => 0x4c0000,
+                        _ => Tint::for_face(block.name(), face.tint_index)
+                            .map_or(0xffffff, |tint| {
+                                archive.biome_tint("minecraft:plains", tint, 0, 0)
+                            }),
+                    };
                     let texture = archive.texture(id)?;
                     let (corners, direction, [left, top, right, bottom]) = if *uvlock {
                         let direction = SIDES[side_index(rotate_block(normal))];
