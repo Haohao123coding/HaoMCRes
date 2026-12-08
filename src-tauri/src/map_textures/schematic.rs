@@ -1,6 +1,6 @@
 use super::{
-    BlockState, Direction, FULL_TEXTURE, Model, ModelApplication, Texture, TextureArchive, Tint,
-    multiply_rgb,
+    BlockState, Direction, ElementRotation, FULL_TEXTURE, Model, ModelApplication, Texture,
+    TextureArchive, Tint, multiply_rgb,
 };
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
@@ -9,6 +9,21 @@ pub(crate) const TILE_PIXELS: usize = TILE_SIZE * TILE_SIZE;
 pub(crate) type TextureTile = [u32; TILE_PIXELS];
 
 pub(crate) struct SchematicTextures(TextureArchive);
+
+pub(crate) enum BlockTextures {
+    Cube(Box<[Option<TextureTile>; 6]>),
+    Model(Vec<ModelQuad>),
+}
+
+pub(crate) struct ModelQuad {
+    pub origin: [f32; 3],
+    pub u: [f32; 3],
+    pub v: [f32; 3],
+    // A negative value reverses the winding while preserving UV orientation.
+    pub light: f32,
+    pub cull_side: Option<usize>,
+    pub tile: Option<TextureTile>,
+}
 
 pub(crate) struct HalfBlockTextures {
     pub mask: u8,
@@ -31,7 +46,7 @@ impl SchematicTextures {
         TextureArchive::open(path).map(Self)
     }
 
-    pub(crate) fn block_faces(&mut self, block: &BlockState) -> [Option<TextureTile>; 6] {
+    pub(crate) fn block(&mut self, block: &BlockState) -> BlockTextures {
         let archive = &mut self.0;
         if matches!(block.name(), "minecraft:water" | "minecraft:bubble_column") {
             let tint = archive.biome_tint("minecraft:plains", Tint::Water, 0, 0);
@@ -40,25 +55,41 @@ impl SchematicTextures {
                 .map(|texture| {
                     std::array::from_fn(|index| sample(texture, tile_uv(index), tint, 0.72))
                 });
-            return [tile; 6];
+            return BlockTextures::Cube(Box::new([tile; 6]));
         }
 
+        let models = block_models(archive, block);
+        if models.iter().any(|model| {
+            model
+                .model
+                .elements
+                .iter()
+                .any(|element| !element.is_full_cube())
+        }) {
+            let quads = model_quads(archive, block, &models);
+            if !quads.is_empty() {
+                return BlockTextures::Model(quads);
+            }
+        }
+        BlockTextures::Cube(Box::new(self.cube_faces(block, models)))
+    }
+
+    fn cube_faces(
+        &mut self,
+        block: &BlockState,
+        models: Vec<RotatedModel>,
+    ) -> [Option<TextureTile>; 6] {
+        let archive = &mut self.0;
         let mut faces = [None; 6];
         for RotatedModel {
             model,
             x: turns_x,
             y: turns_y,
             uvlock,
-        } in block_models(archive, block)
+        } in models
         {
             for element in model.elements.iter() {
-                if element.from != [0.0; 3]
-                    || element.to != [16.0; 3]
-                    || element
-                        .rotation
-                        .as_ref()
-                        .is_some_and(|rotation| rotation.angle != 0.0)
-                {
+                if !element.is_full_cube() {
                     continue;
                 }
                 for (&direction, face) in &element.faces {
@@ -72,16 +103,9 @@ impl SchematicTextures {
                     let Some(texture) = archive.texture(texture_id) else {
                         continue;
                     };
-                    let [x, y, z] = rotate(direction_vector(direction), turns_x, turns_y);
-                    let axis = if x != 0.0 {
-                        0
-                    } else if y != 0.0 {
-                        1
-                    } else {
-                        2
-                    };
-                    let positive = [x, y, z][axis] > 0.0;
-                    let side = 2 * axis + usize::from(positive);
+                    let side = side_index(rotate(direction_vector(direction), turns_x, turns_y));
+                    let axis = side / 2;
+                    let positive = side % 2 != 0;
                     let world_direction = SIDES[side];
                     let [left, top, right, bottom] = face.uv.unwrap_or(FULL_TEXTURE);
                     if ![left, top, right, bottom].into_iter().all(f64::is_finite) {
@@ -100,12 +124,16 @@ impl SchematicTextures {
                         } else {
                             face_uv(unrotate(point, turns_x, turns_y), direction)
                         };
-                        let [u, v] = rotate_uv(uv, (face.rotation / 90).rem_euclid(4) as usize);
-                        let uv = [
-                            (left + u * (right - left)) / 16.0,
-                            (top + v * (bottom - top)) / 16.0,
-                        ];
-                        *pixel = over(sample(texture, uv, tint, 1.0), *pixel);
+                        *pixel = over(
+                            sample_face(
+                                texture,
+                                uv,
+                                [left, top, right, bottom],
+                                face.rotation,
+                                tint,
+                            ),
+                            *pixel,
+                        );
                     }
                 }
             }
@@ -127,11 +155,7 @@ impl SchematicTextures {
         } in block_models(archive, block)
         {
             for element in model.elements.iter() {
-                if element
-                    .rotation
-                    .as_ref()
-                    .is_some_and(|rotation| rotation.angle != 0.0)
-                {
+                if element.is_rotated() {
                     return None;
                 }
                 let from = rotate(element.from.map(|v| v / 16.0 - 0.5), turns_x, turns_y);
@@ -168,10 +192,9 @@ impl SchematicTextures {
                     let Some(texture) = archive.texture(id) else {
                         continue;
                     };
-                    let normal = rotate(direction_vector(direction), turns_x, turns_y);
-                    let axis = normal.iter().position(|&component| component != 0.0)?;
-                    let positive = normal[axis] > 0.0;
-                    let side = axis * 2 + usize::from(positive);
+                    let side = side_index(rotate(direction_vector(direction), turns_x, turns_y));
+                    let axis = side / 2;
+                    let positive = side % 2 != 0;
                     let u_axis = (axis + 1) % 3;
                     let v_axis = (axis + 2) % 3;
                     let plane = if positive { max[axis] } else { min[axis] };
@@ -210,17 +233,13 @@ impl SchematicTextures {
                                 };
                                 let [a, b, c, d] = default_uv;
                                 let uv = [(s * 16.0 - a) / (c - a), (t * 16.0 - b) / (d - b)];
-                                let [s, t] =
-                                    rotate_uv(uv, (face.rotation / 90).rem_euclid(4) as usize);
                                 *pixel = over(
-                                    sample(
+                                    sample_face(
                                         texture,
-                                        [
-                                            (left + s * (right - left)) / 16.0,
-                                            (top + t * (bottom - top)) / 16.0,
-                                        ],
+                                        uv,
+                                        [left, top, right, bottom],
+                                        face.rotation,
                                         tint,
-                                        1.0,
                                     ),
                                     *pixel,
                                 );
@@ -232,6 +251,161 @@ impl SchematicTextures {
         }
         (result.mask != 0).then_some(result)
     }
+}
+
+fn model_quads(
+    archive: &mut TextureArchive,
+    block: &BlockState,
+    models: &[RotatedModel],
+) -> Vec<ModelQuad> {
+    let mut quads = Vec::new();
+    for application in models {
+        let RotatedModel {
+            model,
+            x,
+            y,
+            uvlock,
+        } = application;
+        let rotate_block = |point| rotate(point, *x, *y);
+        for element in model.elements.iter() {
+            if element
+                .from
+                .iter()
+                .chain(&element.to)
+                .any(|value| !(-16.0..=32.0).contains(value))
+            {
+                continue;
+            }
+            let from = element.from.map(|v| v / 16.0 - 0.5);
+            let to = element.to.map(|v| v / 16.0 - 0.5);
+            let rotate_element = element.rotation.as_ref().map(element_transform);
+            let transform = |point| {
+                rotate_block(
+                    rotate_element
+                        .as_ref()
+                        .map_or(point, |rotate| rotate(point)),
+                )
+            };
+            for (&direction, face) in &element.faces {
+                let normal = direction_vector(direction);
+                let side = side_index(normal);
+                let axis = side / 2;
+                let positive = side % 2 != 0;
+                let u = (axis + 1) % 3;
+                let v = (axis + 2) % 3;
+                if to[u] <= from[u] || to[v] <= from[v] {
+                    continue;
+                }
+                let mut origin = from;
+                origin[axis] = if positive { to[axis] } else { from[axis] };
+                let mut along_u = origin;
+                along_u[u] = to[u];
+                let mut along_v = origin;
+                along_v[v] = to[v];
+                let corners = [origin, along_u, along_v];
+                let points = corners.map(transform);
+                if points
+                    .iter()
+                    .flatten()
+                    .any(|value| !(f32::MIN as f64..=f32::MAX as f64).contains(value))
+                {
+                    continue;
+                }
+
+                let original_uv = element.default_uv(direction);
+                let uv = face.uv.unwrap_or(original_uv);
+                let tile = model.texture(&face.texture).and_then(|id| {
+                    let tint = Tint::for_face(block.name(), face.tint_index)
+                        .map_or(0xffffff, |tint| {
+                            archive.biome_tint("minecraft:plains", tint, 0, 0)
+                        });
+                    let texture = archive.texture(id)?;
+                    let (corners, direction, [left, top, right, bottom]) = if *uvlock {
+                        let direction = SIDES[side_index(rotate_block(normal))];
+                        let [a, b] = face_uv(rotate_block(from), direction);
+                        let [c, d] = face_uv(rotate_block(to), direction);
+                        (
+                            corners.map(rotate_block),
+                            direction,
+                            [a.min(c), b.min(d), a.max(c), b.max(d)],
+                        )
+                    } else {
+                        (corners, direction, original_uv.map(|v| v / 16.0))
+                    };
+                    let [start, end_u, end_v] = corners.map(|point| {
+                        let [s, t] = face_uv(point, direction);
+                        [(s - left) / (right - left), (t - top) / (bottom - top)]
+                    });
+                    Some(std::array::from_fn(|index| {
+                        let [s, t] = tile_uv(index);
+                        let coordinates = std::array::from_fn(|i| {
+                            start[i] + s * (end_u[i] - start[i]) + t * (end_v[i] - start[i])
+                        });
+                        sample_face(texture, coordinates, uv, face.rotation, tint)
+                    }))
+                });
+                let [origin, end_u, end_v] = points;
+                let light = if element.shade == Some(false) {
+                    1.0
+                } else if let Some(direction) = element.shade_direction_override {
+                    face_light(rotate_block(direction_vector(direction)))
+                } else {
+                    let normal = element
+                        .rotation
+                        .as_ref()
+                        .map_or(normal, |rotation| rotation.rotate_vector(normal));
+                    face_light(rotate_block(normal))
+                };
+                quads.push(ModelQuad {
+                    origin: origin.map(|v| (v + 0.5) as f32),
+                    u: std::array::from_fn(|axis| (end_u[axis] - origin[axis]) as f32),
+                    v: std::array::from_fn(|axis| (end_v[axis] - origin[axis]) as f32),
+                    light: if positive { light } else { -light },
+                    cull_side: face
+                        .cullface
+                        .map(|direction| side_index(rotate_block(direction_vector(direction)))),
+                    tile,
+                });
+            }
+        }
+    }
+    quads
+}
+
+fn element_transform(rotation: &ElementRotation) -> impl Fn([f64; 3]) -> [f64; 3] {
+    let origin = rotation.origin.unwrap_or([8.0; 3]).map(|v| v / 16.0 - 0.5);
+    let basis: [[f64; 3]; 3] = std::array::from_fn(|axis| {
+        let mut direction = [0.0; 3];
+        direction[axis] = 1.0;
+        let direction = rotation.rotate_vector(direction);
+        if rotation.rescale {
+            let scale = direction.into_iter().map(f64::abs).fold(0.0, f64::max);
+            return direction.map(|component| component / scale);
+        }
+        direction
+    });
+    move |point| {
+        let offset: [f64; 3] = std::array::from_fn(|axis| point[axis] - origin[axis]);
+        std::array::from_fn(|axis| {
+            origin[axis]
+                + offset[0] * basis[0][axis]
+                + offset[1] * basis[1][axis]
+                + offset[2] * basis[2][axis]
+        })
+    }
+}
+
+fn face_light([x, y, z]: [f64; 3]) -> f32 {
+    let vertical = if y >= 0.0 { 1.0 } else { 0.5 };
+    ((x * x * 0.6 + y * y * vertical + z * z * 0.8) / (x * x + y * y + z * z)) as f32
+}
+
+fn side_index(normal: [f64; 3]) -> usize {
+    let axis = normal
+        .iter()
+        .position(|&coordinate| coordinate != 0.0)
+        .unwrap_or(0);
+    2 * axis + usize::from(normal[axis] > 0.0)
 }
 
 fn block_models(archive: &mut TextureArchive, block: &BlockState) -> Vec<RotatedModel> {
@@ -322,6 +496,25 @@ fn rotate_uv(mut uv: [f64; 2], turns: usize) -> [f64; 2] {
 
 fn tile_uv(index: usize) -> [f64; 2] {
     [index % TILE_SIZE, index / TILE_SIZE].map(|pixel| (pixel as f64 + 0.5) / TILE_SIZE as f64)
+}
+
+fn sample_face(
+    texture: &Texture,
+    uv: [f64; 2],
+    [left, top, right, bottom]: [f64; 4],
+    rotation: i32,
+    tint: u32,
+) -> u32 {
+    let [u, v] = rotate_uv(uv, (rotation / 90).rem_euclid(4) as usize);
+    sample(
+        texture,
+        [
+            (left + u * (right - left)) / 16.0,
+            (top + v * (bottom - top)) / 16.0,
+        ],
+        tint,
+        1.0,
+    )
 }
 
 fn sample(texture: &Texture, [u, v]: [f64; 2], tint: u32, alpha: f64) -> u32 {

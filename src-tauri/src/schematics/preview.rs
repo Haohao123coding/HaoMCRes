@@ -2,7 +2,7 @@ use super::{Dimensions, extension, metadata_from_tags, parse_tags, read_nbt, sch
 use crate::{
     client_jar,
     map_biomes::BlockState,
-    map_textures::{SchematicTextures, TILE_PIXELS, TextureTile, half_cell},
+    map_textures::{BlockTextures, SchematicTextures, TILE_PIXELS, TextureTile, half_cell},
 };
 use fastnbt::{ByteArray, LongArray};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -25,8 +25,18 @@ pub struct SchematicPreview {
     faces: Vec<[i32; 7]>,
     // Same layout, but measured in half-block units and sampled with cropped tiles.
     half_faces: Vec<[i32; 7]>,
+    model_faces: Vec<ModelFace>,
     textures: TextureAtlas,
     texture_source: Option<TextureSource>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct ModelFace {
+    origin: [f32; 3],
+    u: [f32; 3],
+    v: [f32; 3],
+    material: u32,
+    light: f32,
 }
 
 #[derive(Serialize)]
@@ -437,6 +447,13 @@ struct Appearance {
     faces: [u32; 6],
     join: bool,
     half: Option<Box<HalfAppearance>>,
+    model: Option<Box<[ModelAppearance]>>,
+}
+
+#[derive(Clone, Copy)]
+struct ModelAppearance {
+    face: ModelFace,
+    cull_side: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -488,6 +505,7 @@ fn mesh(
         dimensions: grid.size,
         faces: Vec::new(),
         half_faces: Vec::new(),
+        model_faces: Vec::new(),
         textures: TextureAtlas::new(),
         texture_source: None,
     };
@@ -523,17 +541,50 @@ fn mesh(
             }
             appearance.half = Some(Box::new(half));
         } else if let Some(assets) = assets.as_mut() {
-            appearance.faces = assets
-                .block_faces(state)
-                .map(|tile| tile.map_or(0, |tile| preview.textures.register(tile)));
-            if let Some(name) = state.name().strip_prefix("minecraft:") {
-                appearance.join =
-                    matches!(name, "glass" | "tinted_glass" | "water" | "bubble_column")
-                        || name.ends_with("_stained_glass");
+            match assets.block(state) {
+                BlockTextures::Cube(tiles) => {
+                    appearance.faces =
+                        tiles.map(|tile| tile.map_or(0, |tile| preview.textures.register(tile)));
+                    if let Some(name) = state.name().strip_prefix("minecraft:") {
+                        appearance.join =
+                            matches!(name, "glass" | "tinted_glass" | "water" | "bubble_column")
+                                || name.ends_with("_stained_glass");
+                    }
+                }
+                BlockTextures::Model(quads) => {
+                    appearance.model = Some(
+                        quads
+                            .into_iter()
+                            .filter_map(|quad| {
+                                let material =
+                                    quad.tile.map_or(0, |tile| preview.textures.register(tile));
+                                (preview.textures.modes[material as usize] != 3).then_some(
+                                    ModelAppearance {
+                                        face: ModelFace {
+                                            origin: quad.origin,
+                                            u: quad.u,
+                                            v: quad.v,
+                                            material,
+                                            light: quad.light,
+                                        },
+                                        cull_side: quad.cull_side,
+                                    },
+                                )
+                            })
+                            .collect(),
+                    );
+                }
             }
         }
     }
 
+    let cube_or_half = |id: u32| {
+        if appearances[id as usize].model.is_some() {
+            0
+        } else {
+            id
+        }
+    };
     for axis in 0..3 {
         let u = (axis + 1) % 3;
         let v = (axis + 2) % 3;
@@ -548,13 +599,13 @@ fn mesh(
                 pos[v] = index / width;
                 pos[axis] = slice;
                 let after = if slice < grid.size[axis] {
-                    grid.cells[grid.index(pos)]
+                    cube_or_half(grid.cells[grid.index(pos)])
                 } else {
                     0
                 };
                 pos[axis] = slice.saturating_sub(1);
                 let before = if slice > 0 {
-                    grid.cells[grid.index(pos)]
+                    cube_or_half(grid.cells[grid.index(pos)])
                 } else {
                     0
                 };
@@ -614,12 +665,12 @@ fn mesh(
     }
     if appearances
         .iter()
-        .any(|appearance| appearance.half.is_some())
+        .any(|appearance| appearance.half.is_some() || appearance.model.is_some())
     {
         let [width, _, length] = grid.size;
         for (index, &id) in grid.cells.iter().enumerate() {
             let appearance = &appearances[id as usize];
-            if appearance.half.is_none() {
+            if appearance.half.is_none() && appearance.model.is_none() {
                 continue;
             }
             let pos = [
@@ -627,6 +678,29 @@ fn mesh(
                 index / (width * length),
                 index / width % length,
             ];
+            if let Some(quads) = &appearance.model {
+                for &ModelAppearance {
+                    mut face,
+                    cull_side,
+                } in quads.iter()
+                {
+                    if cull_side.is_some_and(|side| {
+                        model_face_hidden(grid, &appearances, &preview.textures, pos, side)
+                    }) {
+                        continue;
+                    }
+                    if preview.faces.len() + preview.half_faces.len() + preview.model_faces.len()
+                        == MAX_FACES
+                    {
+                        return Err(too_many_faces());
+                    }
+                    for (coordinate, offset) in face.origin.iter_mut().zip(pos) {
+                        *coordinate += offset as f32;
+                    }
+                    preview.model_faces.push(face);
+                }
+                continue;
+            }
             for axis in 0..3 {
                 emit_half_boundary(
                     &mut preview,
@@ -643,6 +717,32 @@ fn mesh(
         }
     }
     Ok(preview)
+}
+
+fn model_face_hidden(
+    grid: &BlockGrid,
+    appearances: &[Appearance],
+    textures: &TextureAtlas,
+    mut neighbor: [usize; 3],
+    side: usize,
+) -> bool {
+    let axis = side / 2;
+    let offset = if side % 2 == 0 { -1 } else { 1 };
+    let Some(coordinate) = neighbor[axis]
+        .checked_add_signed(offset)
+        .filter(|&coordinate| coordinate < grid.size[axis])
+    else {
+        return false;
+    };
+    neighbor[axis] = coordinate;
+    let id = grid.cells[grid.index(neighbor)];
+    if id == 0 {
+        return false;
+    }
+    let opposite = &appearances[id as usize];
+    opposite.model.is_none()
+        && opposite.half.is_none()
+        && textures.modes[opposite.faces[side ^ 1] as usize] == 0
 }
 
 fn emit_half_boundary(
@@ -681,7 +781,9 @@ fn emit_half_boundary(
                 if modes[index] == 3 || modes[1 - index] == 0 {
                     continue;
                 }
-                if preview.faces.len() + preview.half_faces.len() == MAX_FACES {
+                if preview.faces.len() + preview.half_faces.len() + preview.model_faces.len()
+                    == MAX_FACES
+                {
                     return Err(too_many_faces());
                 }
                 let normal = (axis as i32 + 1) * if index == 0 { 1 } else { -1 };
@@ -875,6 +977,111 @@ mod tests {
             .write_image_data(&pixels)
             .unwrap();
         bytes
+    }
+
+    #[test]
+    fn multipart_blocks_and_sloped_planes_use_their_client_models() {
+        let root = tempfile::tempdir().unwrap();
+        let client = root.path().join("client.jar");
+        let mut jar = ZipWriter::new(fs::File::create(&client).unwrap());
+        let mut write = |name: &str, bytes: &[u8]| {
+            jar.start_file(
+                format!("assets/minecraft/{name}"),
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
+            jar.write_all(bytes).unwrap();
+        };
+        write(
+            "blockstates/oak_fence.json",
+            br#"{"multipart":[
+            {"apply":{"model":"block/post"}},
+            {"when":{"east":"true"},"apply":{"model":"block/arm","y":90,"uvlock":true}}
+        ]}"#,
+        );
+        write(
+            "models/block/post.json",
+            br#"{"elements":[
+            {"from":[6,0,6],"to":[10,16,10],"faces":{"up":{"texture":"block/wood"}}}
+        ]}"#,
+        );
+        write(
+            "models/block/arm.json",
+            br##"{"textures":{"wood":{"sprite":"block/wood","force_translucent":true}},"elements":[
+            {"from":[6,4,0],"to":[10,12,6],"faces":{
+                "up":{"texture":"#wood"},
+                "north":{"texture":"#wood","cullface":"north"}
+            }}
+        ]}"##,
+        );
+        write(
+            "blockstates/rail.json",
+            br#"{"variants":{"shape=ascending_east":{"model":"block/slope","y":90}}}"#,
+        );
+        write("models/block/slope.json", br#"{"elements":[
+            {"from":[0,9,0],"to":[16,9,16],"rotation":{"origin":[8,9,8],"axis":"x","angle":45,"rescale":true},
+              "faces":{"up":{"texture":"block/rail","uv":[4,8,12,16]}}}
+        ]}"#);
+        write(
+            "textures/block/wood.png",
+            &png(|index| [(index % 16) as u8, (index / 16) as u8, 50, 255]),
+        );
+        write(
+            "textures/block/rail.png",
+            &png(|index| {
+                let x = (index % 16) as u8;
+                [x, (index / 16) as u8, 0, if x == 4 { 0 } else { 255 }]
+            }),
+        );
+        jar.finish().unwrap();
+
+        let mut grid = BlockGrid::new([3, 1, 1]).unwrap();
+        let fence = grid.register(parse_state("minecraft:oak_fence[east=true]".into()));
+        let rail = grid.register(parse_state("minecraft:rail[shape=ascending_east]".into()));
+        grid.insert([0, 0, 0], fence);
+        grid.insert([2, 0, 0], rail);
+        let render = |grid: &BlockGrid| {
+            mesh(
+                grid,
+                Some((
+                    SchematicTextures::open(&client).unwrap(),
+                    TextureSource {
+                        version: "fixture".into(),
+                        fallback: false,
+                    },
+                )),
+            )
+            .unwrap()
+        };
+        let connected = render(&grid);
+        assert_eq!(connected.model_faces.len(), 4);
+        assert!(connected.faces.is_empty());
+        let arm = connected
+            .model_faces
+            .iter()
+            .find(|face| face.origin[1] == 0.75)
+            .unwrap();
+        assert_eq!(arm.origin, [1.0, 0.75, 0.375]);
+        assert_eq!(arm.u, [-0.375, 0.0, 0.0]);
+        let arm_tile = arm.material as usize * TILE_PIXELS;
+        assert_eq!(
+            connected.textures.pixels[arm_tile].to_be_bytes(),
+            [9, 0, 50, 255]
+        );
+
+        grid.insert([1, 0, 0], FALLBACK_BLOCK);
+        let touching = render(&grid);
+        assert_eq!(touching.model_faces.len(), 3);
+        assert!(touching.faces.iter().any(|face| face[..2] == [-1, 1]));
+        let slope = touching.model_faces.last().unwrap();
+        assert_eq!(slope.origin, [3.0, 1.0625, 0.0]);
+        assert_eq!(slope.u, [-1.0, -1.0, 0.0]);
+        assert_eq!(slope.v, [0.0, 0.0, 1.0]);
+        let material = slope.material as usize;
+        let tile = &touching.textures.pixels[material * TILE_PIXELS..][..TILE_PIXELS];
+        assert_eq!(touching.textures.modes[material], 1);
+        assert_eq!(tile[0].to_be_bytes(), [4, 8, 0, 0]);
+        assert_eq!(tile[255].to_be_bytes(), [11, 15, 0, 255]);
     }
 
     #[test]

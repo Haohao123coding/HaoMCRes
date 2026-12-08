@@ -14,7 +14,7 @@ use std::{
 use zip::ZipArchive;
 
 mod schematic;
-pub(crate) use schematic::{SchematicTextures, TILE_PIXELS, TextureTile, half_cell};
+pub(crate) use schematic::{BlockTextures, SchematicTextures, TILE_PIXELS, TextureTile, half_cell};
 
 const MAX_ASSET_SIZE: u64 = 16 * 1024 * 1024;
 const MAX_REFERENCE_DEPTH: usize = 32;
@@ -509,13 +509,20 @@ fn condition_matches(condition: &Value, block: &BlockState) -> bool {
 struct ModelFile {
     parent: Option<String>,
     #[serde(default)]
-    textures: HashMap<String, String>,
+    textures: HashMap<String, ModelTexture>,
     elements: Option<Vec<Element>>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+enum ModelTexture {
+    Reference(String),
+    Material { sprite: String },
 }
 
 #[derive(Clone, Default)]
 struct Model {
-    textures: HashMap<String, String>,
+    textures: HashMap<String, ModelTexture>,
     elements: Arc<[Element]>,
 }
 
@@ -523,7 +530,11 @@ impl Model {
     fn texture<'a>(&'a self, mut reference: &'a str) -> Option<&'a str> {
         for _ in 0..MAX_REFERENCE_DEPTH {
             match reference.strip_prefix('#') {
-                Some(key) => reference = self.textures.get(key)?,
+                Some(key) => {
+                    reference = match self.textures.get(key)? {
+                        ModelTexture::Reference(id) | ModelTexture::Material { sprite: id } => id,
+                    }
+                }
                 None => return Some(reference),
             }
         }
@@ -547,19 +558,73 @@ struct Element {
     from: [f64; 3],
     to: [f64; 3],
     rotation: Option<ElementRotation>,
+    shade: Option<bool>,
+    shade_direction_override: Option<Direction>,
     faces: BTreeMap<Direction, Face>,
 }
 
 #[derive(Deserialize)]
 struct ElementRotation {
-    axis: String,
-    angle: f64,
+    origin: Option<[f64; 3]>,
+    #[serde(default)]
+    rescale: bool,
+    #[serde(flatten)]
+    rotation: RotationAngles,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RotationAngles {
+    Single {
+        axis: String,
+        angle: f64,
+    },
+    Euler {
+        #[serde(default)]
+        x: f64,
+        #[serde(default)]
+        y: f64,
+        #[serde(default)]
+        z: f64,
+    },
+}
+
+impl ElementRotation {
+    fn angles(&self) -> [f64; 3] {
+        match &self.rotation {
+            RotationAngles::Single { axis, angle } => match axis.as_str() {
+                "x" => [*angle, 0.0, 0.0],
+                "y" => [0.0, *angle, 0.0],
+                "z" => [0.0, 0.0, *angle],
+                _ => [0.0; 3],
+            },
+            RotationAngles::Euler { x, y, z } => [*x, *y, *z],
+        }
+    }
+
+    fn rotate_vector(&self, mut point: [f64; 3]) -> [f64; 3] {
+        for (axis, angle) in self
+            .angles()
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, angle)| angle != 0.0)
+        {
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let u = (axis + 1) % 3;
+            let v = (axis + 2) % 3;
+            let (a, b) = (point[u], point[v]);
+            point[u] = a * cos - b * sin;
+            point[v] = a * sin + b * cos;
+        }
+        point
+    }
 }
 
 #[derive(Deserialize)]
 struct Face {
     texture: String,
     uv: Option<[f64; 4]>,
+    cullface: Option<Direction>,
     #[serde(default)]
     rotation: i32,
     #[serde(rename = "tintindex")]
@@ -567,6 +632,16 @@ struct Face {
 }
 
 impl Element {
+    fn is_rotated(&self) -> bool {
+        self.rotation
+            .as_ref()
+            .is_some_and(|rotation| rotation.angles() != [0.0; 3])
+    }
+
+    fn is_full_cube(&self) -> bool {
+        self.from == [0.0; 3] && self.to == [16.0; 3] && !self.is_rotated()
+    }
+
     fn projected_area(&self, direction: Direction, model_angle: f64) -> f64 {
         let [dx, dy, dz] = std::array::from_fn(|axis| (self.to[axis] - self.from[axis]).abs());
         let (x, y, z, area) = match direction {
@@ -577,15 +652,11 @@ impl Element {
             Direction::West => (-1.0, 0.0, 0.0, dy * dz),
             Direction::East => (1.0, 0.0, 0.0, dy * dz),
         };
-        let (y, z) = self.rotation.as_ref().map_or((y, z), |rotation| {
-            let (sin, cos) = rotation.angle.to_radians().sin_cos();
-            match rotation.axis.as_str() {
-                "x" => (y * cos - z * sin, y * sin + z * cos),
-                "y" => (y, z * cos - x * sin),
-                "z" => (x * sin + y * cos, z),
-                _ => (y, z),
-            }
-        });
+        let normal = [x, y, z];
+        let [_, y, z] = self
+            .rotation
+            .as_ref()
+            .map_or(normal, |rotation| rotation.rotate_vector(normal));
         let (sin, cos) = model_angle.sin_cos();
         area * (y * cos - z * sin).max(0.0)
     }

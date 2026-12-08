@@ -3,13 +3,19 @@ import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } fr
 import { createBlockRenderer, type SchematicMesh } from "./SchematicBlockRenderer";
 
 type Vector = readonly [x: number, y: number, z: number];
-type View = { yaw: number; pitch: number; zoom: number };
+type View = { yaw: number; pitch: number; zoom: number; panX: number; panY: number };
 type Size = { width: number; height: number };
 type Project = (point: Vector) => { x: number; y: number; depth: number };
 
-const initialView: View = { yaw: Math.PI / 4, pitch: Math.PI / 6, zoom: 1 };
+const initialView: View = { yaw: Math.PI / 4, pitch: Math.PI / 6, zoom: 1, panX: 0, panY: 0 };
 const pitchLimit = Math.PI * 0.45;
 const keyboardRotation = Math.PI / 18;
+const arrowDirections = new Map<string, readonly [number, number]>([
+  ["ArrowLeft", [-1, 0]],
+  ["ArrowRight", [1, 0]],
+  ["ArrowUp", [0, -1]],
+  ["ArrowDown", [0, 1]],
+]);
 const axes: ReadonlyArray<{ label: string; direction: Vector; color: string }> = [
   { label: "X", direction: [1, 0, 0], color: "#ff7777" },
   { label: "Y", direction: [0, 1, 0], color: "#79da79" },
@@ -28,6 +34,10 @@ function zoomBy(view: View, factor: number): View {
   return { ...view, zoom: Math.max(0.3, Math.min(5, view.zoom * factor)) };
 }
 
+function panBy(view: View, x: number, y: number): View {
+  return { ...view, panX: view.panX + x / view.zoom, panY: view.panY + y / view.zoom };
+}
+
 function createProjection({ yaw, pitch }: View): Project {
   const sinYaw = Math.sin(yaw);
   const cosYaw = Math.cos(yaw);
@@ -43,7 +53,8 @@ function createProjection({ yaw, pitch }: View): Project {
   };
 }
 
-function drawBlocks(renderer: NonNullable<ReturnType<typeof createBlockRenderer>>, { width, height }: Size, [x, y, z]: Vector, view: View, project: Project) {
+function drawBlocks(renderer: NonNullable<ReturnType<typeof createBlockRenderer>>, { width, height }: Size, view: View, project: Project) {
+  const [x, y, z] = renderer.extent;
   const topPadding = Math.min(30, height * 0.2);
   const availableHeight = height - topPadding;
   const diagonal = Math.hypot(x, y, z);
@@ -52,7 +63,11 @@ function drawBlocks(renderer: NonNullable<ReturnType<typeof createBlockRenderer>
     const point = project(direction);
     return [2 * point.x * scale / width, -2 * point.y * scale / height, -2 * point.depth / diagonal];
   });
-  renderer.draw(matrix, -topPadding / height);
+  renderer.draw(
+    matrix,
+    2 * view.panX * view.zoom / width,
+    -(topPadding + 2 * view.panY * view.zoom) / height,
+  );
 }
 
 function drawAxes(context: CanvasRenderingContext2D, { width, height }: Size, project: Project) {
@@ -122,7 +137,7 @@ export default function SchematicPreview({ instancePath, relativePath }: { insta
 
 function SchematicViewport({ preview }: { preview: SchematicMesh }) {
   const { dimensions } = preview;
-  const hasFaces = preview.faces.length > 0 || preview.halfFaces.length > 0;
+  const hasFaces = preview.faces.length > 0 || preview.halfFaces.length > 0 || preview.modelFaces.length > 0;
   const [view, setView] = useState(initialView);
   const [size, setSize] = useState<Size>({ width: 0, height: 0 });
   const [contextVersion, setContextVersion] = useState(0);
@@ -131,7 +146,7 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
   const blockCanvas = useRef<HTMLCanvasElement>(null);
   const axisCanvas = useRef<HTMLCanvasElement>(null);
   const renderer = useRef<ReturnType<typeof createBlockRenderer>>(null);
-  const drag = useRef<{ id: number; x: number; y: number; view: View } | null>(null);
+  const drag = useRef<{ id: number; x: number; y: number; view: View; pan: boolean } | null>(null);
 
   useEffect(() => {
     const element = viewport.current;
@@ -200,7 +215,7 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
       if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
     }
     const project = createProjection(view);
-    if (renderer.current) drawBlocks(renderer.current, size, dimensions, view, project);
+    if (renderer.current) drawBlocks(renderer.current, size, view, project);
 
     const context = directions.getContext("2d");
     if (!context) return;
@@ -208,18 +223,23 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
     context.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
     context.clearRect(0, 0, width, height);
     drawAxes(context, size, project);
-  }, [contextVersion, dimensions, preview, size, view]);
+  }, [contextVersion, preview, size, view]);
 
   function startDrag(event: PointerEvent<HTMLDivElement>) {
-    if (!event.isPrimary || event.button !== 0 || drag.current) return;
+    if (!event.isPrimary || event.button < 0 || event.button > 2 || drag.current) return;
+    const pan = event.button !== 0 || event.shiftKey;
+    if (event.button === 1) event.preventDefault();
+    event.currentTarget.focus({ preventScroll: true });
     event.currentTarget.setPointerCapture(event.pointerId);
-    drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, view };
+    drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, view, pan };
   }
 
   function moveDrag(event: PointerEvent<HTMLDivElement>) {
     const start = drag.current;
     if (start?.id !== event.pointerId) return;
-    setView(rotate(start.view, (start.x - event.clientX) * 0.01, (event.clientY - start.y) * 0.01));
+    const x = event.clientX - start.x;
+    const y = event.clientY - start.y;
+    setView(start.pan ? panBy(start.view, x, y) : rotate(start.view, -x * 0.01, y * 0.01));
   }
 
   function endDrag(event: PointerEvent<HTMLDivElement>) {
@@ -227,11 +247,15 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
   }
 
   function changeViewWithKeyboard(event: KeyboardEvent<HTMLDivElement>) {
+    const direction = arrowDirections.get(event.key);
+    if (direction) {
+      const [x, y] = direction;
+      const pan = event.shiftKey;
+      setView((current) => pan ? panBy(current, x * 24, y * 24) : rotate(current, x * keyboardRotation, y * keyboardRotation));
+      event.preventDefault();
+      return;
+    }
     switch (event.key) {
-      case "ArrowLeft": setView((current) => rotate(current, -keyboardRotation, 0)); break;
-      case "ArrowRight": setView((current) => rotate(current, keyboardRotation, 0)); break;
-      case "ArrowUp": setView((current) => rotate(current, 0, -keyboardRotation)); break;
-      case "ArrowDown": setView((current) => rotate(current, 0, keyboardRotation)); break;
       case "+":
       case "=": setView((current) => zoomBy(current, 1.2)); break;
       case "-": setView((current) => zoomBy(current, 1 / 1.2)); break;
@@ -244,6 +268,7 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
     <>
       <div className="resource-preview-controls">
         <button type="button" onClick={() => setView(initialView)}>重置视角</button>
+        {hasFaces && !renderError && <span>中键或右键拖动平移</span>}
         {!hasFaces && <span>没有可显示的方块</span>}
         {hasFaces && (
           <span>{preview.textureSource
@@ -256,13 +281,14 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
         ref={viewport}
         className="resource-preview-viewport schematic-preview-viewport"
         role="group"
-        aria-label="投影预览，Y 轴为高度。拖动或按方向键旋转，滚轮或加减键缩放"
+        aria-label="投影预览，Y 轴为高度。左键拖动或按方向键旋转，中键或右键拖动、Shift 加左键拖动或 Shift 加方向键平移，滚轮或加减键缩放"
         tabIndex={0}
         onPointerDown={startDrag}
         onPointerMove={moveDrag}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
         onLostPointerCapture={endDrag}
+        onContextMenu={(event) => event.preventDefault()}
         onKeyDown={changeViewWithKeyboard}
       >
         <canvas ref={blockCanvas} className="schematic-preview-canvas" aria-hidden="true" />
