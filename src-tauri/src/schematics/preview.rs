@@ -76,11 +76,17 @@ struct TextureAtlas {
 
 impl TextureAtlas {
     fn new() -> Self {
-        let white = [0xffffffff; TILE_PIXELS];
+        let missing = std::array::from_fn(|index| {
+            if (index % 16 < 8) == (index / 16 < 8) {
+                0x000000ff
+            } else {
+                0xf800f8ff
+            }
+        });
         Self {
-            pixels: white.to_vec(),
+            pixels: missing.to_vec(),
             modes: vec![0],
-            indices: HashMap::from([(white, 0)]),
+            indices: HashMap::from([(missing, 0)]),
             quarters: HashMap::new(),
         }
     }
@@ -109,9 +115,6 @@ impl TextureAtlas {
     }
 
     fn quarter(&mut self, material: u32, u: usize, v: usize) -> u32 {
-        if material == 0 {
-            return 0;
-        }
         let key = (material, u, v);
         if let Some(&texture) = self.quarters.get(&key) {
             return texture;
@@ -840,7 +843,14 @@ fn emit_half_boundary(
                 pos[(axis + 1) % 3] = u;
                 pos[(axis + 2) % 3] = v;
                 let cell = half_cell(pos);
-                (half.mask & (1 << cell) != 0).then_some(half.faces[cell][side])
+                (half.mask & (1 << cell) != 0).then(|| {
+                    let material = half.faces[cell][side];
+                    if material == 0 {
+                        preview.textures.quarter(material, u, v)
+                    } else {
+                        material
+                    }
+                })
             });
             if internal && materials.iter().all(Option::is_some) {
                 continue;
@@ -1124,7 +1134,17 @@ mod tests {
             .filter(|face| face[0].abs() == 1 && face[1] == 2)
             .copied()
             .collect();
-        assert_eq!(touching, [[-1, 2, 1, 0, 1, 1, 0], [-1, 2, 1, 1, 1, 1, 0]]);
+        assert_eq!(touching.len(), 2);
+        assert_eq!(touching[0][..6], [-1, 2, 1, 0, 1, 1]);
+        assert_eq!(touching[1][..6], [-1, 2, 1, 1, 1, 1]);
+        for (face, color) in touching.iter().zip([0xf800f8ff, 0x000000ff]) {
+            let start = face[6] as usize * TILE_PIXELS;
+            assert!(
+                preview.textures.pixels[start..start + TILE_PIXELS]
+                    .iter()
+                    .all(|&pixel| pixel == color)
+            );
+        }
     }
 
     fn png(palette: impl Fn(usize) -> [u8; 4]) -> Vec<u8> {
@@ -1138,6 +1158,89 @@ mod tests {
             .write_image_data(&pixels)
             .unwrap();
         bytes
+    }
+
+    #[test]
+    fn renders_block_entities_without_client_block_geometry() {
+        let root = tempfile::tempdir().unwrap();
+        let client = root.path().join("client.jar");
+        let mut jar = ZipWriter::new(fs::File::create(&client).unwrap());
+        for path in [
+            "entity/chest/normal_left",
+            "entity/chest/normal_right",
+            "entity/shulker/shulker_red",
+            "block/oak_planks",
+        ] {
+            jar.start_file(
+                format!("assets/minecraft/textures/{path}.png"),
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
+            jar.write_all(&png(|index| [100 + (index % 16) as u8, 111, 58, 255]))
+                .unwrap();
+        }
+        jar.finish().unwrap();
+        let mut grid = BlockGrid::new([4, 1, 1]).unwrap();
+        for (x, state) in [
+            "minecraft:chest[facing=south,type=right]",
+            "minecraft:chest[facing=south,type=left]",
+            "minecraft:red_shulker_box[facing=east]",
+            "minecraft:oak_sign[rotation=2]",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = grid.register(parse_state(state.into()));
+            grid.insert([x, 0, 0], id);
+        }
+        let preview = mesh(
+            &grid,
+            Some((
+                SchematicTextures::open(&client).unwrap(),
+                TextureSource {
+                    version: "fixture".into(),
+                    fallback: false,
+                },
+            )),
+        )
+        .unwrap();
+        assert!(preview.faces.is_empty());
+        assert!(preview.model_faces.iter().all(|face| face.material != 0));
+        let front = |x| {
+            let face = preview
+                .model_faces
+                .iter()
+                .find(|face| {
+                    face.origin == [x, 9.0 / 16.0, 15.0 / 16.0] && face.u[0] == 15.0 / 16.0
+                })
+                .unwrap();
+            let start = face.material as usize * TILE_PIXELS;
+            (preview.textures.pixels[start..start + 16])
+                .iter()
+                .map(|pixel| pixel.to_be_bytes()[0])
+                .collect::<Vec<_>>()
+        };
+        let right = front(1.0 / 16.0);
+        let left = front(1.0);
+        assert_eq!((right[15], left[0]), (110, 114));
+        assert!(
+            !preview
+                .model_faces
+                .iter()
+                .any(|face| face.origin[0] == 1.0 && face.u[0] == 0.0 && face.v[0] == 0.0)
+        );
+        assert!(
+            preview
+                .model_faces
+                .iter()
+                .any(|face| face.origin[0] == 2.25 && face.u[0] == 0.0 && face.v[0] > 0.0)
+        );
+        assert!(
+            preview
+                .model_faces
+                .iter()
+                .any(|face| face.origin[0] >= 3.0 && face.origin[1] > 1.0)
+        );
     }
 
     #[test]

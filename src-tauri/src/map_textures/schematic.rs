@@ -4,6 +4,8 @@ use super::{
 };
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
+mod block_entities;
+
 const TILE_SIZE: usize = 16;
 pub(crate) const TILE_PIXELS: usize = TILE_SIZE * TILE_SIZE;
 pub(crate) type TextureTile = [u32; TILE_PIXELS];
@@ -79,17 +81,25 @@ impl SchematicTextures {
     pub(crate) fn block(&mut self, block: &BlockState) -> BlockTextures {
         let archive = &mut self.0;
         let models = block_models(archive, block);
-        if models.iter().any(|model| {
+        let quads = if models.iter().any(|model| {
             model
                 .model
                 .elements
                 .iter()
                 .any(|element| !element.is_full_cube())
         }) {
-            let quads = model_quads(archive, block, &models);
-            if !quads.is_empty() {
-                return BlockTextures::Model(quads);
-            }
+            model_quads(archive, block, &models)
+        } else {
+            Vec::new()
+        };
+        if quads.iter().any(|quad| quad.tile.is_some()) {
+            return BlockTextures::Model(quads);
+        }
+        if let Some(model) = block_entities::model(archive, block) {
+            return BlockTextures::Model(model_quads(archive, block, &[model]));
+        }
+        if !quads.is_empty() {
+            return BlockTextures::Model(quads);
         }
         BlockTextures::Cube(Box::new(self.cube_faces(block, models)))
     }
