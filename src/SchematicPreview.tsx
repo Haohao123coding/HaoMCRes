@@ -122,6 +122,7 @@ export default function SchematicPreview({ instancePath, relativePath }: { insta
 
 function SchematicViewport({ preview }: { preview: SchematicMesh }) {
   const { dimensions } = preview;
+  const hasFaces = preview.faces.length > 0 || preview.halfFaces.length > 0;
   const [view, setView] = useState(initialView);
   const [size, setSize] = useState<Size>({ width: 0, height: 0 });
   const [contextVersion, setContextVersion] = useState(0);
@@ -164,9 +165,9 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
     const element = blockCanvas.current;
     if (!element) return;
 
-    const blocks = preview.faces.length > 0 ? createBlockRenderer(element, preview) : null;
+    const blocks = hasFaces ? createBlockRenderer(element, preview) : null;
     renderer.current = blocks;
-    setRenderError(preview.faces.length > 0 && !blocks);
+    setRenderError(hasFaces && !blocks);
 
     function onContextLost(event: Event) {
       event.preventDefault();
@@ -183,7 +184,7 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
       blocks?.dispose();
       renderer.current = null;
     };
-  }, [preview, contextVersion]);
+  }, [preview, contextVersion, hasFaces]);
 
   useEffect(() => {
     const blocks = blockCanvas.current;
@@ -243,8 +244,8 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
     <>
       <div className="resource-preview-controls">
         <button type="button" onClick={() => setView(initialView)}>重置视角</button>
-        {preview.faces.length === 0 && <span>没有可显示的方块</span>}
-        {preview.faces.length > 0 && (
+        {!hasFaces && <span>没有可显示的方块</span>}
+        {hasFaces && (
           <span>{preview.textureSource
             ? `纹理版本 ${preview.textureSource.version}${preview.textureSource.fallback ? "（回退）" : ""}`
             : "未找到可用的客户端纹理，使用白色材质"}</span>

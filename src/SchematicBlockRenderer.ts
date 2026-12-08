@@ -1,20 +1,22 @@
 type Vector = readonly [number, number, number];
 type Face = [normal: number, plane: number, u: number, v: number, width: number, height: number, material: number];
+type RenderFace = [...Face, tileRepeat: number];
 
 export type SchematicMesh = {
   dimensions: Vector;
   faces: Face[];
+  halfFaces: Face[];
   textures: { pixels: number[]; modes: number[] };
   textureSource: { version: string; fallback: boolean } | null;
 };
 
-const faceSize = 7;
+const faceSize = 8;
 const tileSize = 16;
 
 const vertexSource = `#version 300 es
 layout(location = 0) in vec3 face;
 layout(location = 1) in vec3 bounds;
-layout(location = 2) in float material;
+layout(location = 2) in vec2 material;
 uniform mat3 projection;
 uniform vec3 center;
 uniform float verticalOffset;
@@ -33,8 +35,8 @@ void main() {
   point[(axis + 2) % 3] = bounds.x + corner.y * bounds.z;
   vec3 projected = projection * (point - center);
   gl_Position = vec4(projected.x, projected.y + verticalOffset, projected.z, 1.0);
-  tileUv = corner * bounds.yz;
-  layer = int(material);
+  tileUv = corner * bounds.yz * material.y;
+  layer = int(material.x);
 
   // Minecraft-style directional shading for full block faces.
   light = axis == 1 ? (face.x > 0.0 ? 1.0 : 0.5) : (axis == 0 ? 0.6 : 0.8);
@@ -66,7 +68,7 @@ function compileShader(gl: WebGL2RenderingContext, type: number, source: string)
   return null;
 }
 
-function faceCenter([normal, plane, u, v, width, height]: Face): [number, number, number] {
+function faceCenter([normal, plane, u, v, width, height]: RenderFace): [number, number, number] {
   const axis = Math.abs(normal) - 1;
   const center: [number, number, number] = [0, 0, 0];
   center[axis] = plane;
@@ -120,11 +122,15 @@ export function createBlockRenderer(canvas: HTMLCanvasElement, mesh: SchematicMe
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
 
-  const solid: Face[] = [];
-  const translucent: { face: Face; center: Vector; depth: number }[] = [];
-  for (const face of mesh.faces) {
+  const solid: RenderFace[] = [];
+  const translucent: { face: RenderFace; center: Vector; depth: number }[] = [];
+  function addFace(face: RenderFace) {
     if (modes[face[6]] === 2) translucent.push({ face, center: faceCenter(face), depth: 0 });
     else solid.push(face);
+  }
+  for (const face of mesh.faces) addFace([...face, 1]);
+  for (const [normal, plane, u, v, width, height, material] of mesh.halfFaces) {
+    addFace([normal, plane / 2, u / 2, v / 2, width / 2, height / 2, material, 2]);
   }
   const solidFaces = new Float32Array(solid.length * faceSize);
   solid.forEach((face, index) => solidFaces.set(face, index * faceSize));
@@ -138,7 +144,7 @@ export function createBlockRenderer(canvas: HTMLCanvasElement, mesh: SchematicMe
     context.bindBuffer(context.ARRAY_BUFFER, buffer);
     for (const index of [0, 1, 2]) {
       context.enableVertexAttribArray(index);
-      context.vertexAttribPointer(index, index === 2 ? 1 : 3, context.FLOAT, false, faceSize * 4, index * 12);
+      context.vertexAttribPointer(index, index === 2 ? 2 : 3, context.FLOAT, false, faceSize * 4, index * 12);
       context.vertexAttribDivisor(index, 1);
     }
     context.drawArraysInstanced(context.TRIANGLE_STRIP, 0, 4, count);

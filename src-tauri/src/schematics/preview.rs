@@ -2,7 +2,7 @@ use super::{Dimensions, extension, metadata_from_tags, parse_tags, read_nbt, sch
 use crate::{
     client_jar,
     map_biomes::BlockState,
-    map_textures::{SchematicTextures, TILE_PIXELS, TextureTile},
+    map_textures::{SchematicTextures, TILE_PIXELS, TextureTile, half_cell},
 };
 use fastnbt::{ByteArray, LongArray};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -23,6 +23,8 @@ pub struct SchematicPreview {
     dimensions: [usize; 3],
     // Signed axis, plane, rectangle in the other two axes, and texture index.
     faces: Vec<[i32; 7]>,
+    // Same layout, but measured in half-block units and sampled with cropped tiles.
+    half_faces: Vec<[i32; 7]>,
     textures: TextureAtlas,
     texture_source: Option<TextureSource>,
 }
@@ -40,6 +42,8 @@ struct TextureAtlas {
     modes: Vec<u8>,
     #[serde(skip)]
     indices: HashMap<TextureTile, u32>,
+    #[serde(skip)]
+    quarters: HashMap<(u32, usize, usize), u32>,
 }
 
 impl TextureAtlas {
@@ -49,6 +53,7 @@ impl TextureAtlas {
             pixels: white.to_vec(),
             modes: vec![0],
             indices: HashMap::from([(white, 0)]),
+            quarters: HashMap::new(),
         }
     }
 
@@ -73,6 +78,25 @@ impl TextureAtlas {
         self.modes.push(mode);
         self.indices.insert(tile, id);
         id
+    }
+
+    fn quarter(&mut self, material: u32, u: usize, v: usize) -> u32 {
+        if material == 0 {
+            return 0;
+        }
+        let key = (material, u, v);
+        if let Some(&texture) = self.quarters.get(&key) {
+            return texture;
+        }
+        let offset = material as usize * TILE_PIXELS;
+        let tile = std::array::from_fn(|index| {
+            let x = u * 8 + (index % 16) / 2;
+            let y = v * 8 + (index / 16) / 2;
+            self.pixels[offset + y * 16 + x]
+        });
+        let texture = self.register(tile);
+        self.quarters.insert(key, texture);
+        texture
     }
 }
 
@@ -412,6 +436,48 @@ fn decode_litematic(litematic: Litematic) -> io::Result<BlockGrid> {
 struct Appearance {
     faces: [u32; 6],
     join: bool,
+    half: Option<Box<HalfAppearance>>,
+}
+
+#[derive(Clone)]
+struct HalfAppearance {
+    mask: u8,
+    faces: [[u32; 6]; 8],
+}
+
+fn half_mask(state: &BlockState) -> Option<u8> {
+    let name = state.name();
+    let slab = name.ends_with("_slab");
+    if (!slab && !name.ends_with("_stairs")) || (slab && state.property("type") == Some("double")) {
+        return None;
+    }
+    let top = state.property(if slab { "type" } else { "half" }) == Some("top");
+    let facing = state.property("facing").unwrap_or("north");
+    let shape = state.property("shape").unwrap_or("straight");
+    let mut mask = 0;
+    for x in 0..2 {
+        for y in 0..2 {
+            for z in 0..2 {
+                let (far, left) = match facing {
+                    "east" => (x == 1, z == 0),
+                    "south" => (z == 1, x == 1),
+                    "west" => (x == 0, z == 1),
+                    _ => (z == 0, x == 0),
+                };
+                let step = match shape {
+                    "inner_left" => far || left,
+                    "inner_right" => far || !left,
+                    "outer_left" => far && left,
+                    "outer_right" => far && !left,
+                    _ => far,
+                };
+                if y == usize::from(top) || (!slab && step) {
+                    mask |= 1 << half_cell([x, y, z]);
+                }
+            }
+        }
+    }
+    Some(mask)
 }
 
 fn mesh(
@@ -421,6 +487,7 @@ fn mesh(
     let mut preview = SchematicPreview {
         dimensions: grid.size,
         faces: Vec::new(),
+        half_faces: Vec::new(),
         textures: TextureAtlas::new(),
         texture_source: None,
     };
@@ -429,18 +496,33 @@ fn mesh(
     }
 
     let mut appearances = vec![Appearance::default(); grid.palette.len() + 2];
-    if let Some((mut assets, texture_source)) = source {
+    let mut assets = source.map(|(assets, texture_source)| {
         preview.texture_source = Some(texture_source);
-        let mut used = vec![false; appearances.len()];
-        for &cell in &grid.cells {
-            used[cell as usize] = true;
+        assets
+    });
+    let mut used = vec![false; appearances.len()];
+    for &cell in &grid.cells {
+        used[cell as usize] = true;
+    }
+    for (index, state) in grid.palette.iter().enumerate() {
+        let id = index + 2;
+        if !used[id] {
+            continue;
         }
-        for (index, state) in grid.palette.iter().enumerate() {
-            let id = index + 2;
-            if !used[id] {
-                continue;
+        let appearance = &mut appearances[id];
+        if let Some(mask) = half_mask(state) {
+            let mut half = HalfAppearance {
+                mask,
+                faces: [[0; 6]; 8],
+            };
+            if let Some(model) = assets.as_mut().and_then(|assets| assets.half_block(state)) {
+                half.mask = model.mask;
+                for ((cell, side), tile) in model.tiles {
+                    half.faces[cell][side] = preview.textures.register(tile);
+                }
             }
-            let appearance = &mut appearances[id];
+            appearance.half = Some(Box::new(half));
+        } else if let Some(assets) = assets.as_mut() {
             appearance.faces = assets
                 .block_faces(state)
                 .map(|tile| tile.map_or(0, |tile| preview.textures.register(tile)));
@@ -478,6 +560,16 @@ fn mesh(
                 };
                 let front = &appearances[before as usize];
                 let back = &appearances[after as usize];
+                if front.half.is_some() || back.half.is_some() {
+                    emit_half_boundary(
+                        &mut preview,
+                        axis,
+                        [slice * 2, pos[u] * 2, pos[v] * 2],
+                        [(before, front), (after, back)],
+                        false,
+                    )?;
+                    continue;
+                }
                 if before == after && (before == 0 || front.join) {
                     continue;
                 }
@@ -501,11 +593,115 @@ fn mesh(
                 }
             }
             let normal = axis as i32 + 1;
-            merge_faces(&mut positive, width, normal, slice, &mut preview.faces)?;
-            merge_faces(&mut negative, width, -normal, slice, &mut preview.faces)?;
+            let remaining = MAX_FACES - preview.half_faces.len();
+            merge_faces(
+                &mut positive,
+                width,
+                normal,
+                slice,
+                &mut preview.faces,
+                remaining,
+            )?;
+            merge_faces(
+                &mut negative,
+                width,
+                -normal,
+                slice,
+                &mut preview.faces,
+                remaining,
+            )?;
+        }
+    }
+    if appearances
+        .iter()
+        .any(|appearance| appearance.half.is_some())
+    {
+        let [width, _, length] = grid.size;
+        for (index, &id) in grid.cells.iter().enumerate() {
+            let appearance = &appearances[id as usize];
+            if appearance.half.is_none() {
+                continue;
+            }
+            let pos = [
+                index % width,
+                index / (width * length),
+                index / width % length,
+            ];
+            for axis in 0..3 {
+                emit_half_boundary(
+                    &mut preview,
+                    axis,
+                    [
+                        pos[axis] * 2 + 1,
+                        pos[(axis + 1) % 3] * 2,
+                        pos[(axis + 2) % 3] * 2,
+                    ],
+                    [(id, appearance); 2],
+                    true,
+                )?;
+            }
         }
     }
     Ok(preview)
+}
+
+fn emit_half_boundary(
+    preview: &mut SchematicPreview,
+    axis: usize,
+    [plane, start_u, start_v]: [usize; 3],
+    blocks: [(u32, &Appearance); 2],
+    internal: bool,
+) -> io::Result<()> {
+    for u in 0..2 {
+        for v in 0..2 {
+            let materials = std::array::from_fn::<_, 2, _>(|index| {
+                let (id, appearance) = blocks[index];
+                if id == 0 {
+                    return None;
+                }
+                let positive = index == 0;
+                let side = axis * 2 + usize::from(positive);
+                let Some(half) = &appearance.half else {
+                    return Some(preview.textures.quarter(appearance.faces[side], u, v));
+                };
+                let mut pos = [0; 3];
+                pos[axis] = usize::from(positive != internal);
+                pos[(axis + 1) % 3] = u;
+                pos[(axis + 2) % 3] = v;
+                let cell = half_cell(pos);
+                (half.mask & (1 << cell) != 0).then_some(half.faces[cell][side])
+            });
+            if internal && materials.iter().all(Option::is_some) {
+                continue;
+            }
+            let modes = materials
+                .map(|material| material.map_or(3, |id| preview.textures.modes[id as usize]));
+            for (index, material) in materials.into_iter().enumerate() {
+                let Some(material) = material else { continue };
+                if modes[index] == 3 || modes[1 - index] == 0 {
+                    continue;
+                }
+                if preview.faces.len() + preview.half_faces.len() == MAX_FACES {
+                    return Err(too_many_faces());
+                }
+                let normal = (axis as i32 + 1) * if index == 0 { 1 } else { -1 };
+                preview.half_faces.push([
+                    normal,
+                    plane as i32,
+                    (start_u + u) as i32,
+                    (start_v + v) as i32,
+                    1,
+                    1,
+                    material as i32,
+                ]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn too_many_faces() -> io::Error {
+    io::Error::other("投影中的方块分布过于复杂，无法预览。")
 }
 
 fn merge_faces(
@@ -514,6 +710,7 @@ fn merge_faces(
     normal: i32,
     slice: usize,
     faces: &mut Vec<[i32; 7]>,
+    limit: usize,
 ) -> io::Result<()> {
     for index in 0..plane.len() {
         let material = plane[index];
@@ -535,8 +732,8 @@ fn merge_faces(
         for row in (index..end).step_by(width) {
             plane[row..row + span].fill(0);
         }
-        if faces.len() == MAX_FACES {
-            return Err(io::Error::other("投影中的方块分布过于复杂，无法预览。"));
+        if faces.len() == limit {
+            return Err(too_many_faces());
         }
         faces.push([
             normal,
@@ -590,6 +787,83 @@ mod tests {
         grid.cells.iter().map(|&cell| cell != 0).collect()
     }
 
+    #[test]
+    fn slabs_and_stairs_keep_their_state_geometry_without_textures() {
+        let one_block = |state: &str| {
+            let mut grid = BlockGrid::new([1, 1, 1]).unwrap();
+            let id = grid.register(parse_state(state.into()));
+            grid.insert([0, 0, 0], id);
+            mesh(&grid, None).unwrap()
+        };
+        let bottom = one_block("minecraft:oak_slab[type=bottom]");
+        assert!(bottom.faces.is_empty());
+        assert!(bottom.half_faces.iter().any(|face| face[..2] == [2, 1]));
+        assert!(!bottom.half_faces.iter().any(|face| face[..2] == [2, 2]));
+        let top = one_block("minecraft:oak_slab[type=top]");
+        assert!(top.half_faces.iter().any(|face| face[..2] == [-2, 1]));
+        assert!(!top.half_faces.iter().any(|face| face[..2] == [-2, 0]));
+        let double = one_block("minecraft:oak_slab[type=double]");
+        assert_eq!(double.faces.len(), 6);
+        assert!(double.half_faces.is_empty());
+
+        for (shape, expected_step) in [
+            ("straight", [false, true, false, true]),
+            ("inner_left", [true, true, false, true]),
+            ("inner_right", [false, true, true, true]),
+            ("outer_left", [false, true, false, false]),
+            ("outer_right", [false, false, false, true]),
+        ] {
+            let preview = one_block(&format!(
+                "minecraft:oak_stairs[facing=east,half=bottom,shape={shape}]"
+            ));
+            for (index, high) in expected_step.into_iter().enumerate() {
+                let x = index as i32 % 2;
+                let z = index as i32 / 2;
+                assert!(
+                    preview
+                        .half_faces
+                        .iter()
+                        .any(|face| face[..4] == [2, if high { 2 } else { 1 }, z, x])
+                );
+            }
+        }
+        let upside_down = one_block("minecraft:oak_stairs[facing=north,half=top,shape=straight]");
+        assert!(
+            upside_down
+                .half_faces
+                .iter()
+                .any(|face| face[..4] == [-2, 0, 0, 0])
+        );
+        assert!(
+            upside_down
+                .half_faces
+                .iter()
+                .any(|face| face[..4] == [-2, 1, 1, 0])
+        );
+    }
+
+    #[test]
+    fn a_slab_only_hides_the_covered_half_of_an_adjacent_cube() {
+        let mut grid = BlockGrid::new([2, 1, 1]).unwrap();
+        let slab = grid.register(parse_state("minecraft:oak_slab[type=bottom]".into()));
+        grid.insert([0, 0, 0], slab);
+        grid.insert([1, 0, 0], FALLBACK_BLOCK);
+        let preview = mesh(&grid, None).unwrap();
+        assert!(
+            !preview
+                .faces
+                .iter()
+                .any(|face| face[0].abs() == 1 && face[1] == 1)
+        );
+        let touching: Vec<_> = preview
+            .half_faces
+            .iter()
+            .filter(|face| face[0].abs() == 1 && face[1] == 2)
+            .copied()
+            .collect();
+        assert_eq!(touching, [[-1, 2, 1, 0, 1, 1, 0], [-1, 2, 1, 1, 1, 1, 0]]);
+    }
+
     fn png(palette: impl Fn(usize) -> [u8; 4]) -> Vec<u8> {
         let pixels: Vec<_> = (0..TILE_PIXELS).flat_map(palette).collect();
         let mut bytes = Vec::new();
@@ -601,6 +875,89 @@ mod tests {
             .write_image_data(&pixels)
             .unwrap();
         bytes
+    }
+
+    #[test]
+    fn half_blocks_use_client_elements_rotations_and_cropped_uvs() {
+        let root = tempfile::tempdir().unwrap();
+        let client = root.path().join("client.jar");
+        let mut jar = ZipWriter::new(fs::File::create(&client).unwrap());
+        let mut write = |name: &str, bytes: &[u8]| {
+            jar.start_file(name, SimpleFileOptions::default()).unwrap();
+            jar.write_all(bytes).unwrap();
+        };
+        write("assets/minecraft/blockstates/oak_slab.json", br#"{"variants":{"type=bottom":{"model":"block/bottom"},"type=top":{"model":"block/top"}}}"#);
+        write("assets/minecraft/blockstates/oak_stairs.json", br#"{"variants":{"facing=north,half=top,shape=outer_left":{"model":"block/outer","x":180,"y":270,"uvlock":true}}}"#);
+        let element = |from, to| {
+            serde_json::json!({
+                "from": from, "to": to,
+                "faces": {
+                    "north":{"texture":"block/oak"},
+                    "south":{"texture":"block/oak"},
+                    "east":{"texture":"block/oak"},
+                    "west":{"texture":"block/oak"},
+                    "up":{"texture":"block/top"},
+                    "down":{"texture":"block/top"},
+                }
+            })
+        };
+        let bottom = element([0, 0, 0], [16, 8, 16]);
+        let top = element([0, 8, 0], [16, 16, 16]);
+        let corner = element([8, 8, 8], [16, 16, 16]);
+        for (name, elements) in [
+            ("bottom", vec![bottom.clone()]),
+            ("top", vec![top]),
+            ("outer", vec![bottom, corner]),
+        ] {
+            let model = serde_json::json!({"elements": elements});
+            write(
+                &format!("assets/minecraft/models/block/{name}.json"),
+                &serde_json::to_vec(&model).unwrap(),
+            );
+        }
+        write(
+            "assets/minecraft/textures/block/oak.png",
+            &png(|index| [(index / 16) as u8, 0, 0, 255]),
+        );
+        write(
+            "assets/minecraft/textures/block/top.png",
+            &png(|_| [0, 255, 0, 255]),
+        );
+        jar.finish().unwrap();
+
+        let render = |state: &str| {
+            let mut grid = BlockGrid::new([1, 1, 1]).unwrap();
+            let id = grid.register(parse_state(state.into()));
+            grid.insert([0, 0, 0], id);
+            mesh(
+                &grid,
+                Some((
+                    SchematicTextures::open(&client).unwrap(),
+                    TextureSource {
+                        version: "fixture".into(),
+                        fallback: false,
+                    },
+                )),
+            )
+            .unwrap()
+        };
+        let pixel_at = |preview: &SchematicPreview, face: [i32; 4], pixel: usize| {
+            let material = preview
+                .half_faces
+                .iter()
+                .find(|quad| quad[..4] == face)
+                .unwrap()[6] as usize;
+            preview.textures.pixels[material * TILE_PIXELS + pixel].to_be_bytes()
+        };
+        let bottom = render("minecraft:oak_slab[type=bottom]");
+        assert_eq!(pixel_at(&bottom, [3, 2, 0, 0], 0), [15, 0, 0, 255]);
+        assert_eq!(pixel_at(&bottom, [3, 2, 0, 0], 255), [8, 0, 0, 255]);
+        assert_eq!(pixel_at(&bottom, [2, 1, 0, 0], 0), [0, 255, 0, 255]);
+        let top = render("minecraft:oak_slab[type=top]");
+        assert_eq!(pixel_at(&top, [3, 2, 0, 1], 0), [7, 0, 0, 255]);
+        let stairs = render("minecraft:oak_stairs[facing=north,half=top,shape=outer_left]");
+        assert_eq!(pixel_at(&stairs, [-2, 0, 0, 0], 0), [0, 255, 0, 255]);
+        assert_eq!(pixel_at(&stairs, [-2, 1, 0, 1], 0), [0, 255, 0, 255]);
     }
 
     #[test]
