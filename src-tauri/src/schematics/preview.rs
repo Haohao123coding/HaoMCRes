@@ -2,7 +2,9 @@ use super::{Dimensions, extension, metadata_from_tags, parse_tags, read_nbt, sch
 use crate::{
     client_jar,
     map_biomes::BlockState,
-    map_textures::{BlockTextures, SchematicTextures, TILE_PIXELS, TextureTile, half_cell},
+    map_textures::{
+        BlockTextures, FluidKind, SchematicTextures, TILE_PIXELS, TextureTile, half_cell,
+    },
 };
 use fastnbt::{ByteArray, LongArray};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -16,6 +18,9 @@ const MAX_CELLS: usize = 16 * 1024 * 1024;
 const MAX_FACES: usize = 200_000;
 const MAX_TEXTURES: usize = 2048;
 const FALLBACK_BLOCK: u32 = 1;
+
+mod fluids;
+use fluids::FluidState;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +42,19 @@ struct ModelFace {
     v: [f32; 3],
     material: u32,
     light: f32,
+    // Extra height of the fourth corner beyond the two edge vectors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bend: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uv: Option<FluidUv>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum FluidUv {
+    Repeat,
+    FlowSurface,
+    FlowSide,
 }
 
 #[derive(Serialize)]
@@ -171,6 +189,7 @@ struct Legacy {
     length: i16,
     blocks: ByteArray,
     add_blocks: Option<ByteArray>,
+    data: Option<ByteArray>,
 }
 
 struct BlockGrid {
@@ -192,6 +211,19 @@ impl BlockGrid {
 
     fn index(&self, [x, y, z]: [usize; 3]) -> usize {
         (y * self.size[2] + z) * self.size[0] + x
+    }
+
+    fn cell(&self, [x, y, z]: [isize; 3]) -> u32 {
+        let pos = [x as usize, y as usize, z as usize];
+        if pos
+            .into_iter()
+            .zip(self.size)
+            .all(|(coordinate, limit)| coordinate < limit)
+        {
+            self.cells[self.index(pos)]
+        } else {
+            0
+        }
     }
 
     fn insert(&mut self, pos: [usize; 3], state: u32) {
@@ -360,16 +392,42 @@ fn decode_legacy(legacy: Legacy) -> io::Result<BlockGrid> {
     if legacy.blocks.len() != grid.cells.len() {
         return Err(invalid());
     }
-    for (index, cell) in grid.cells.iter_mut().enumerate() {
+    let mut fluids = [[0; 16]; 2];
+    for index in 0..grid.cells.len() {
         let high = legacy
             .add_blocks
             .as_ref()
             .and_then(|bytes| bytes.get(index / 2))
             .copied()
             .unwrap_or(0) as u8;
-        if legacy.blocks[index] != 0 || (high >> ((index % 2) * 4)) & 0x0f != 0 {
-            *cell = FALLBACK_BLOCK;
-        }
+        let low = legacy.blocks[index] as u8;
+        let high = (high >> ((index % 2) * 4)) & 0x0f;
+        grid.cells[index] = match (high, low) {
+            (0, 0) => 0,
+            (0, 8..=11) => {
+                let kind = if low <= 9 {
+                    FluidKind::Water
+                } else {
+                    FluidKind::Lava
+                };
+                let level = legacy
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get(index))
+                    .copied()
+                    .unwrap_or(0) as usize
+                    & 15;
+                let id = &mut fluids[kind as usize][level];
+                if *id == 0 {
+                    *id = grid.register(parse_state(format!(
+                        "minecraft:{}[level={level}]",
+                        kind.name()
+                    )));
+                }
+                *id
+            }
+            _ => FALLBACK_BLOCK,
+        };
     }
     Ok(grid)
 }
@@ -448,6 +506,17 @@ struct Appearance {
     join: bool,
     half: Option<Box<HalfAppearance>>,
     model: Option<Box<[ModelAppearance]>>,
+    fluid: Option<FluidState>,
+}
+
+impl Appearance {
+    fn is_cube(&self) -> bool {
+        self.fluid.is_none() && self.model.is_none() && self.half.is_none()
+    }
+
+    fn occludes_face(&self, side: usize, textures: &TextureAtlas) -> bool {
+        self.is_cube() && textures.modes[self.faces[side] as usize] == 0
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -528,7 +597,9 @@ fn mesh(
             continue;
         }
         let appearance = &mut appearances[id];
-        if let Some(mask) = half_mask(state) {
+        if let Some(fluid) = FluidState::from_block(state) {
+            appearance.fluid = Some(fluid);
+        } else if let Some(mask) = half_mask(state) {
             let mut half = HalfAppearance {
                 mask,
                 faces: [[0; 6]; 8],
@@ -546,9 +617,8 @@ fn mesh(
                     appearance.faces =
                         tiles.map(|tile| tile.map_or(0, |tile| preview.textures.register(tile)));
                     if let Some(name) = state.name().strip_prefix("minecraft:") {
-                        appearance.join =
-                            matches!(name, "glass" | "tinted_glass" | "water" | "bubble_column")
-                                || name.ends_with("_stained_glass");
+                        appearance.join = matches!(name, "glass" | "tinted_glass")
+                            || name.ends_with("_stained_glass");
                     }
                 }
                 BlockTextures::Model(quads) => {
@@ -566,6 +636,8 @@ fn mesh(
                                             v: quad.v,
                                             material,
                                             light: quad.light,
+                                            bend: None,
+                                            uv: None,
                                         },
                                         cull_side: quad.cull_side,
                                     },
@@ -579,7 +651,8 @@ fn mesh(
     }
 
     let cube_or_half = |id: u32| {
-        if appearances[id as usize].model.is_some() {
+        let appearance = &appearances[id as usize];
+        if appearance.model.is_some() || appearance.fluid.is_some() {
             0
         } else {
             id
@@ -716,6 +789,7 @@ fn mesh(
             }
         }
     }
+    fluids::emit(grid, &appearances, assets.as_mut(), &mut preview)?;
     Ok(preview)
 }
 
@@ -739,10 +813,7 @@ fn model_face_hidden(
     if id == 0 {
         return false;
     }
-    let opposite = &appearances[id as usize];
-    opposite.model.is_none()
-        && opposite.half.is_none()
-        && textures.modes[opposite.faces[side ^ 1] as usize] == 0
+    appearances[id as usize].occludes_face(side ^ 1, textures)
 }
 
 fn emit_half_boundary(
@@ -887,6 +958,96 @@ mod tests {
 
     fn occupied(grid: &BlockGrid) -> Vec<bool> {
         grid.cells.iter().map(|&cell| cell != 0).collect()
+    }
+
+    #[test]
+    fn mixed_water_levels_share_corners_and_hide_internal_faces() {
+        let mut grid = BlockGrid::new([3, 2, 1]).unwrap();
+        for (pos, level) in [
+            ([0, 0, 0], 0),
+            ([1, 0, 0], 3),
+            ([2, 0, 0], 7),
+            ([0, 1, 0], 8),
+        ] {
+            let id = grid.register(parse_state(format!("minecraft:water[level={level}]")));
+            grid.insert(pos, id);
+        }
+        let preview = mesh(&grid, None).unwrap();
+        assert!(preview.faces.is_empty());
+        let surface = |x| {
+            preview
+                .model_faces
+                .iter()
+                .find(|face| face.origin[0] == x && matches!(face.uv, Some(FluidUv::FlowSurface)))
+                .unwrap()
+        };
+        let middle = surface(1.0);
+        let low = surface(2.0);
+        assert_eq!(middle.origin[1], 1.0);
+        assert!((middle.origin[1] + middle.u[1] - low.origin[1]).abs() < 1e-6);
+        assert!(low.u[1] < 0.0);
+        assert_eq!(preview.textures.modes[middle.material as usize], 2);
+        assert!(!preview.model_faces.iter().any(|face| {
+            matches!(face.uv, Some(FluidUv::FlowSide))
+                && face.origin[1] == 0.0
+                && face.u[2] == 1.0
+                && (1.0..=2.0).contains(&face.origin[0])
+        }));
+    }
+
+    #[test]
+    fn a_bounded_pool_merges_sources_and_bubble_columns_into_one_surface() {
+        let mut grid = BlockGrid::new([6, 2, 5]).unwrap();
+        let source = grid.register(parse_state("minecraft:water[level=0]".into()));
+        let bubble = grid.register(parse_state("minecraft:bubble_column[drag=true]".into()));
+        for x in 0..6 {
+            for z in 0..5 {
+                grid.insert([x, 0, z], FALLBACK_BLOCK);
+                let id = if x == 0 || x == 5 || z == 0 || z == 4 {
+                    FALLBACK_BLOCK
+                } else if (x + z) % 2 == 0 {
+                    source
+                } else {
+                    bubble
+                };
+                grid.insert([x, 1, z], id);
+            }
+        }
+        let preview = mesh(&grid, None).unwrap();
+        assert_eq!(preview.model_faces.len(), 1);
+        let surface = preview.model_faces[0];
+        assert_eq!(surface.origin, [1.0, 1.0 + 8.0 / 9.0, 1.0]);
+        assert_eq!(surface.u, [4.0, 0.0, 0.0]);
+        assert_eq!(surface.v, [0.0, 0.0, 3.0]);
+    }
+
+    #[test]
+    fn legacy_fluid_ids_keep_their_levels_and_fallback_colors() {
+        let grid = fixture(
+            compound([
+                ("Width", Short(4)),
+                ("Height", Short(1)),
+                ("Length", Short(1)),
+                (
+                    "Blocks",
+                    ByteArray(fastnbt::ByteArray::new(vec![8, 9, 10, 11])),
+                ),
+                ("Data", ByteArray(fastnbt::ByteArray::new(vec![3, 0, 5, 0]))),
+            ]),
+            "schematic",
+        );
+        for (index, (name, level)) in [("water", "3"), ("water", "0"), ("lava", "5"), ("lava", "0")]
+            .into_iter()
+            .enumerate()
+        {
+            let state = &grid.palette[grid.cells[index] as usize - 2];
+            assert_eq!(state.name(), format!("minecraft:{name}"));
+            assert_eq!(state.property("level"), Some(level));
+        }
+        let preview = mesh(&grid, None).unwrap();
+        assert_eq!(preview.textures.modes, [0, 2, 0]);
+        assert_eq!(preview.textures.pixels[TILE_PIXELS], 0x3f76e5a0);
+        assert_eq!(preview.textures.pixels[2 * TILE_PIXELS], 0xff7419ff);
     }
 
     #[test]

@@ -10,6 +10,21 @@ pub(crate) type TextureTile = [u32; TILE_PIXELS];
 
 pub(crate) struct SchematicTextures(TextureArchive);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FluidKind {
+    Water,
+    Lava,
+}
+
+impl FluidKind {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Water => "water",
+            Self::Lava => "lava",
+        }
+    }
+}
+
 pub(crate) enum BlockTextures {
     Cube(Box<[Option<TextureTile>; 6]>),
     Model(Vec<ModelQuad>),
@@ -46,18 +61,23 @@ impl SchematicTextures {
         TextureArchive::open(path).map(Self)
     }
 
+    pub(crate) fn fluid_tile(&mut self, kind: FluidKind, variant: &str) -> Option<TextureTile> {
+        let archive = &mut self.0;
+        let (tint, alpha) = match kind {
+            FluidKind::Water => (
+                archive.biome_tint("minecraft:plains", Tint::Water, 0, 0),
+                0.82,
+            ),
+            FluidKind::Lava => (0xffffff, 1.0),
+        };
+        let id = format!("minecraft:block/{}_{variant}", kind.name());
+        archive.texture(&id).map(|texture| {
+            std::array::from_fn(|index| sample(texture, tile_uv(index), tint, alpha))
+        })
+    }
+
     pub(crate) fn block(&mut self, block: &BlockState) -> BlockTextures {
         let archive = &mut self.0;
-        if matches!(block.name(), "minecraft:water" | "minecraft:bubble_column") {
-            let tint = archive.biome_tint("minecraft:plains", Tint::Water, 0, 0);
-            let tile = archive
-                .texture("minecraft:block/water_still")
-                .map(|texture| {
-                    std::array::from_fn(|index| sample(texture, tile_uv(index), tint, 0.72))
-                });
-            return BlockTextures::Cube(Box::new([tile; 6]));
-        }
-
         let models = block_models(archive, block);
         if models.iter().any(|model| {
             model

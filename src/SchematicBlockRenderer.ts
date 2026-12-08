@@ -1,7 +1,15 @@
 type Vector = readonly [number, number, number];
 type Face = [normal: number, plane: number, u: number, v: number, width: number, height: number, material: number];
-type ModelFace = { origin: Vector; u: Vector; v: Vector; material: number; light: number };
-type RenderFace = [...Vector, ...Vector, ...Vector, material: number, light: number, tileRepeat: number];
+type ModelFace = {
+  origin: Vector;
+  u: Vector;
+  v: Vector;
+  material: number;
+  light: number;
+  bend?: number;
+  uv?: "repeat" | "flowSurface" | "flowSide";
+};
+type RenderFace = [...Vector, ...Vector, ...Vector, material: number, light: number, uvMapping: number, bend: number];
 
 export type SchematicMesh = {
   dimensions: Vector;
@@ -12,14 +20,16 @@ export type SchematicMesh = {
   textureSource: { version: string; fallback: boolean } | null;
 };
 
-const faceSize = 12;
+const faceSize = 13;
 const tileSize = 16;
+const uvMappings = { repeat: 1, flowSurface: -1, flowSide: -2 };
 
 const vertexSource = `#version 300 es
 layout(location = 0) in vec3 origin;
 layout(location = 1) in vec3 edgeU;
 layout(location = 2) in vec3 edgeV;
 layout(location = 3) in vec3 material;
+layout(location = 4) in float bend;
 uniform mat3 projection;
 uniform vec3 center;
 uniform vec2 offset;
@@ -32,9 +42,20 @@ void main() {
   if (material.y < 0.0) corner = corner.yx;
 
   vec3 point = origin + corner.x * edgeU + corner.y * edgeV;
+  point.y += corner.x * corner.y * bend;
   vec3 projected = projection * (point - center);
   gl_Position = vec4(projected.xy + offset, projected.z, 1.0);
-  tileUv = material.z == 0.0 ? corner : corner * vec2(length(edgeU), length(edgeV)) * material.z;
+  if (material.z == ${uvMappings.flowSurface}.0) {
+    vec2 slope = -vec2(edgeU.y, edgeV.y) - vec2(0.5 * bend);
+    vec2 downhill = dot(slope, slope) > 0.000001 ? normalize(slope) : vec2(0.0, 1.0);
+    vec2 across = vec2(downhill.y, -downhill.x);
+    vec2 centered = corner - 0.5;
+    tileUv = 0.5 + 0.5 * vec2(dot(centered, across), dot(centered, downhill));
+  } else if (material.z == ${uvMappings.flowSide}.0) {
+    tileUv = 0.5 * vec2(corner.x, 1.0 - (point.y - origin.y));
+  } else {
+    tileUv = material.z == 0.0 ? corner : corner * vec2(length(edgeU), length(edgeV)) * material.z;
+  }
   layer = int(material.x);
   light = abs(material.y);
 }
@@ -78,11 +99,12 @@ function rectangle([normal, plane, u, v, width, height, material]: Face, subdivi
   edgeU[uAxis] = width / subdivisions;
   edgeV[vAxis] = height / subdivisions;
   const light = axis === 1 ? (normal > 0 ? 1 : 0.5) : (axis === 0 ? 0.6 : 0.8);
-  return [...origin, ...edgeU, ...edgeV, material, light * Math.sign(normal), subdivisions];
+  return [...origin, ...edgeU, ...edgeV, material, light * Math.sign(normal), subdivisions, 0];
 }
 
-function faceCenter([x, y, z, ux, uy, uz, vx, vy, vz]: RenderFace): Vector {
-  return [x + (ux + vx) / 2, y + (uy + vy) / 2, z + (uz + vz) / 2];
+function faceCenter(face: RenderFace): Vector {
+  const [x, y, z, ux, uy, uz, vx, vy, vz] = face;
+  return [x + (ux + vx) / 2, y + (uy + vy) / 2 + face[12] / 4, z + (uz + vz) / 2];
 }
 
 export function createBlockRenderer(canvas: HTMLCanvasElement, mesh: SchematicMesh) {
@@ -140,11 +162,12 @@ export function createBlockRenderer(canvas: HTMLCanvasElement, mesh: SchematicMe
   for (const face of mesh.halfFaces) addFace(rectangle(face, 2));
   const [x, y, z] = mesh.dimensions;
   const extent: [number, number, number] = [x, y, z];
-  for (const { origin, u, v, material, light } of mesh.modelFaces) {
-    addFace([...origin, ...u, ...v, material, light, 0]);
+  for (const { origin, u, v, material, light, bend = 0, uv } of mesh.modelFaces) {
+    addFace([...origin, ...u, ...v, material, light, uv ? uvMappings[uv] : 0, bend]);
     for (const axis of [0, 1, 2] as const) {
-      const min = origin[axis] + Math.min(0, u[axis]) + Math.min(0, v[axis]);
-      const max = origin[axis] + Math.max(0, u[axis]) + Math.max(0, v[axis]);
+      const farCorner = u[axis] + v[axis] + (axis === 1 ? bend : 0);
+      const min = origin[axis] + Math.min(0, u[axis], v[axis], farCorner);
+      const max = origin[axis] + Math.max(0, u[axis], v[axis], farCorner);
       extent[axis] = Math.max(extent[axis], mesh.dimensions[axis] - 2 * min, 2 * max - mesh.dimensions[axis]);
     }
   }
@@ -158,9 +181,9 @@ export function createBlockRenderer(canvas: HTMLCanvasElement, mesh: SchematicMe
 
   function drawFaces(context: WebGL2RenderingContext, buffer: WebGLBuffer, count: number) {
     context.bindBuffer(context.ARRAY_BUFFER, buffer);
-    for (const index of [0, 1, 2, 3]) {
+    for (const index of [0, 1, 2, 3, 4]) {
       context.enableVertexAttribArray(index);
-      context.vertexAttribPointer(index, 3, context.FLOAT, false, faceSize * 4, index * 12);
+      context.vertexAttribPointer(index, index === 4 ? 1 : 3, context.FLOAT, false, faceSize * 4, index * 12);
       context.vertexAttribDivisor(index, 1);
     }
     context.drawArraysInstanced(context.TRIANGLE_STRIP, 0, 4, count);

@@ -14,7 +14,9 @@ use std::{
 use zip::ZipArchive;
 
 mod schematic;
-pub(crate) use schematic::{BlockTextures, SchematicTextures, TILE_PIXELS, TextureTile, half_cell};
+pub(crate) use schematic::{
+    BlockTextures, FluidKind, SchematicTextures, TILE_PIXELS, TextureTile, half_cell,
+};
 
 const MAX_ASSET_SIZE: u64 = 16 * 1024 * 1024;
 const MAX_REFERENCE_DEPTH: usize = 32;
