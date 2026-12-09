@@ -4,12 +4,21 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, Read},
+    io::{self, Cursor, Read},
     path::Path,
 };
 use zip::{ZipArchive, result::ZipError};
 
 const MAX_METADATA_BYTES: u64 = 1024 * 1024;
+const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ICON_DIMENSION: u32 = 1024;
+const PREFERRED_ICON_SIZE: u32 = 128;
+const LOADER_METADATA: [(&str, &str); 4] = [
+    ("fabric.mod.json", "Fabric"),
+    ("quilt.mod.json", "Quilt"),
+    ("META-INF/mods.toml", "Forge"),
+    ("META-INF/neoforge.mods.toml", "NeoForge"),
+];
 
 #[derive(Serialize)]
 pub struct ModCompatibility {
@@ -34,6 +43,23 @@ struct TomlMetadata {
 struct TomlDependency {
     mod_id: String,
     version_range: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TomlModLogos {
+    mods: Vec<TomlModLogo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TomlModLogo {
+    logo_file: Option<String>,
+}
+
+fn open_mod_archive(instance_path: &Path, name: &str) -> io::Result<ZipArchive<File>> {
+    let (path, _, _) = mod_file(instance_path, name)?;
+    ZipArchive::new(File::open(path)?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn entry_text(archive: &mut ZipArchive<File>, entry: &str) -> io::Result<Option<String>> {
@@ -83,18 +109,11 @@ fn quilt_versions(dependency: &Value) -> Vec<String> {
 }
 
 pub fn read_mod_compatibility(instance_path: &Path, name: &str) -> io::Result<ModCompatibility> {
-    let (path, _, _) = mod_file(instance_path, name)?;
-    let mut archive = ZipArchive::new(File::open(path)?)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut archive = open_mod_archive(instance_path, name)?;
     let mut loaders: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let mut incomplete = false;
 
-    for (entry, loader) in [
-        ("fabric.mod.json", "Fabric"),
-        ("quilt.mod.json", "Quilt"),
-        ("META-INF/mods.toml", "Forge"),
-        ("META-INF/neoforge.mods.toml", "NeoForge"),
-    ] {
+    for (entry, loader) in LOADER_METADATA {
         let text = match entry_text(&mut archive, entry) {
             Ok(Some(text)) => text,
             Ok(None) => continue,
@@ -168,10 +187,153 @@ pub fn read_mod_compatibility(instance_path: &Path, name: &str) -> io::Result<Mo
     })
 }
 
+fn json_icon_paths(icon: &Value) -> Vec<&str> {
+    if let Some(path) = icon.as_str() {
+        return vec![path];
+    }
+    let Some(icons) = icon.as_object() else {
+        return Vec::new();
+    };
+    let mut icons: Vec<_> = icons
+        .iter()
+        .filter_map(|(size, path)| Some((size.parse::<u32>().ok()?, path.as_str()?)))
+        .collect();
+    icons.sort_by_key(|(size, _)| {
+        (
+            *size < PREFERRED_ICON_SIZE,
+            size.abs_diff(PREFERRED_ICON_SIZE),
+        )
+    });
+    icons.into_iter().map(|(_, path)| path).collect()
+}
+
+fn read_png_icon(archive: &mut ZipArchive<File>, path: &str) -> Option<Vec<u8>> {
+    let entry = archive.by_name(path).ok()?;
+    if !entry.is_file() || entry.size() > MAX_ICON_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    entry
+        .take(MAX_ICON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_ICON_BYTES {
+        return None;
+    }
+
+    let mut decoder = png::Decoder::new(Cursor::new(bytes.as_slice()));
+    let header = decoder.read_header_info().ok()?;
+    if header.width > MAX_ICON_DIMENSION || header.height > MAX_ICON_DIMENSION {
+        return None;
+    }
+    let mut reader = decoder.read_info().ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    reader.next_frame(&mut pixels).ok()?;
+    Some(bytes)
+}
+
+pub fn read_mod_icon(instance_path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+    let mut archive = open_mod_archive(instance_path, name)?;
+    for (entry, loader) in LOADER_METADATA {
+        let Ok(Some(text)) = entry_text(&mut archive, entry) else {
+            continue;
+        };
+        let icon = if matches!(loader, "Fabric" | "Quilt") {
+            let Ok(document) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let icon = if loader == "Fabric" {
+                &document["icon"]
+            } else {
+                &document["quilt_loader"]["metadata"]["icon"]
+            };
+            json_icon_paths(icon)
+                .into_iter()
+                .find_map(|path| read_png_icon(&mut archive, path))
+        } else {
+            let Ok(document) = toml::from_str::<TomlModLogos>(&text) else {
+                continue;
+            };
+            document
+                .mods
+                .iter()
+                .filter_map(|mod_info| mod_info.logo_file.as_deref())
+                .find_map(|path| read_png_icon(&mut archive, path))
+        };
+        if icon.is_some() {
+            return Ok(icon);
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, io::Write};
+
+    #[test]
+    fn reads_declared_png_icons_from_enabled_and_disabled_mods() {
+        fn png_icon(color: [u8; 3]) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&color)
+                .unwrap();
+            bytes
+        }
+
+        let instance = tempfile::tempdir().unwrap();
+        let directory = instance.path().join("mods");
+        fs::create_dir(&directory).unwrap();
+        let icon = png_icon([255, 0, 0]);
+        let small_icon = png_icon([0, 0, 255]);
+        for (name, metadata_path, metadata) in [
+            (
+                "fabric.jar",
+                "fabric.mod.json",
+                r#"{"icon":{"16":"small.png","128":"broken.png","256":"assets/icon.png"}}"#,
+            ),
+            (
+                "quilt.jar.disabled",
+                "quilt.mod.json",
+                r#"{"quilt_loader":{"metadata":{"icon":"assets/icon.png"}}}"#,
+            ),
+            (
+                "forge.jar",
+                "META-INF/mods.toml",
+                "[[mods]]\nlogoFile='missing.png'\n[[mods]]\nlogoFile='assets/icon.png'",
+            ),
+            (
+                "neoforge.jar",
+                "META-INF/neoforge.mods.toml",
+                "[[mods]]\nlogoFile='assets/icon.png'",
+            ),
+            ("no-icon.jar", "fabric.mod.json", r#"{"icon":"broken.png"}"#),
+        ] {
+            let mut jar = zip::ZipWriter::new(File::create(directory.join(name)).unwrap());
+            for (path, data) in [
+                (metadata_path, metadata.as_bytes()),
+                ("assets/icon.png", icon.as_slice()),
+                ("small.png", small_icon.as_slice()),
+                ("broken.png", b"not a PNG"),
+            ] {
+                jar.start_file(path, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                jar.write_all(data).unwrap();
+            }
+            jar.finish().unwrap();
+            let actual = read_mod_icon(instance.path(), name).unwrap();
+            assert_eq!(
+                actual.as_deref(),
+                (name != "no-icon.jar").then_some(icon.as_slice()),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn reads_loader_metadata_from_disabled_jar() {

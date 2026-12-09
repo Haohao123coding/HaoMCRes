@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Fragment, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import "./App.css";
+import ModIcon from "./ModIcon";
 import SaveMap from "./SaveMap";
 import SchematicPreview from "./SchematicPreview";
 
@@ -882,12 +883,17 @@ function App() {
                       title={item.kind === "file" ? item.relativePath : undefined}
                       onClick={() => selectResource(instancePath, item)}
                     >
-                      {item.name}
+                      {category === "mods" && item.kind === "file" ? (
+                        <span className="mod-title">
+                          <ModIcon instancePath={instancePath} mod={item} />
+                          <span>
+                            {item.name}
+                            {item.disabled && <span className="mod-status">已禁用</span>}
+                          </span>
+                        </span>
+                      ) : item.name}
                       {item.kind === "save" && item.worldName && (
                         <span className="world-name">{item.worldName}</span>
-                      )}
-                      {item.kind === "file" && item.disabled && (
-                        <span className="mod-status">已禁用</span>
                       )}
                     </button>
                   </li>
@@ -930,7 +936,12 @@ function App() {
           <div className="panel-scroll" key={selection ? resourceKey(selection.item) : undefined} tabIndex={selection ? 0 : undefined}>
             {selection ? (
               <>
-                {category !== "schematics" && <p className="save-folder">{selection.item.name}</p>}
+                {category === "mods" && selection.item.kind === "file" && instancePath ? (
+                  <p className="save-folder mod-title">
+                    <ModIcon instancePath={instancePath} mod={selection.item} />
+                    <span>{selection.item.name}</span>
+                  </p>
+                ) : category !== "schematics" && <p className="save-folder">{selection.item.name}</p>}
                 <ResourceInfo
                   selection={selection}
                   instancePath={instancePath ?? ""}

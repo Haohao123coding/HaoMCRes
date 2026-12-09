@@ -58,6 +58,20 @@ async fn read_mod_compatibility(
 }
 
 #[tauri::command]
+async fn read_mod_icon(
+    instance_path: String,
+    name: String,
+) -> Result<tauri::ipc::Response, String> {
+    let icon = tauri::async_runtime::spawn_blocking(move || {
+        mods::read_mod_icon(std::path::Path::new(&instance_path), &name)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    Ok(tauri::ipc::Response::new(icon.unwrap_or_default()))
+}
+
+#[tauri::command]
 async fn set_mod_disabled(
     instance_path: String,
     name: String,
@@ -238,6 +252,7 @@ pub fn run() {
             list_resource_files,
             set_mod_disabled,
             read_mod_compatibility,
+            read_mod_icon,
             rename_schematic,
             set_schematic_author,
             read_schematic_details,
