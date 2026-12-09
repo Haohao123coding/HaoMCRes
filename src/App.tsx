@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { Fragment, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import "./App.css";
 import ModIcon from "./ModIcon";
@@ -33,6 +34,29 @@ type SchematicDetails = {
 type ModCompatibility = {
   loaders: { loader: string; minecraft: string[] }[];
   incomplete: boolean;
+  mods: ModDeclaration[];
+};
+type ModDeclaration = {
+  id: string;
+  loader: string;
+  name: string | null;
+  version: string | null;
+  description: string | null;
+  authors: string[];
+  contributors: string[];
+  licenses: string[];
+  environment: string | null;
+  links: { homepage: string | null; sources: string | null; issues: string | null };
+  dependencies: { kind: string; target: string; versions: string[]; side: string | null }[];
+};
+
+const dependencyLabels = {
+  depends: "必需依赖",
+  optional: "可选依赖",
+  recommends: "推荐依赖",
+  suggests: "建议依赖",
+  conflicts: "不建议搭配",
+  breaks: "不兼容",
 };
 
 type SaveDetails = {
@@ -526,6 +550,111 @@ function SchematicInfo({ instancePath, item, onRename }: {
   );
 }
 
+function modEnvironment(value: string | null) {
+  switch (value?.toLowerCase()) {
+    case "client": return "客户端";
+    case "server":
+    case "dedicated_server": return "服务端";
+    case "both":
+    case "*": return "客户端和服务端";
+    default: return value;
+  }
+}
+
+function webLink(value: string | null) {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function ModMetadata({ mod, showHeading }: { mod: ModDeclaration; showHeading: boolean }) {
+  const [linkError, setLinkError] = useState(false);
+  const fields = [
+    ["模组 ID", mod.id],
+    ["模组版本", mod.version],
+    ["作者", mod.authors.join("、")],
+    ["贡献者", mod.contributors.join("、")],
+    ["许可证", mod.licenses.join("、")],
+    ["运行环境", modEnvironment(mod.environment)],
+  ];
+  const links = [
+    { label: "项目主页", url: webLink(mod.links.homepage) },
+    { label: "源代码", url: webLink(mod.links.sources) },
+    { label: "问题反馈", url: webLink(mod.links.issues) },
+  ];
+
+  return (
+    <div className="mod-metadata">
+      {showHeading && <h3>{mod.name || mod.id} <small>{mod.loader}</small></h3>}
+      <dl className="save-fields">
+        {fields.filter(([, value]) => value?.trim()).map(([label, value]) => (
+          <Fragment key={label}><dt>{label}</dt><dd>{value}</dd></Fragment>
+        ))}
+        {links.some(({ url }) => url) && (
+          <>
+            <dt>项目链接</dt>
+            <dd className="mod-links">
+              {links.map(({ label, url }) => url && (
+                <button key={label} type="button" title={url} onClick={() => {
+                  setLinkError(false);
+                  void openUrl(url).catch(() => setLinkError(true));
+                }}>{label}</button>
+              ))}
+            </dd>
+          </>
+        )}
+      </dl>
+      {linkError && <p role="alert">无法打开项目链接。</p>}
+    </div>
+  );
+}
+
+function ModNotes({ mod, showHeading }: { mod: ModDeclaration; showHeading: boolean }) {
+  const description = mod.description?.trim() ? mod.description : null;
+  if (!description && mod.dependencies.length === 0) return null;
+
+  return (
+    <div className="mod-metadata">
+      {showHeading && <h3>{mod.name || mod.id} <small>{mod.loader}</small></h3>}
+      {description && (
+        <details className="resource-preview" open={description.length <= 180}>
+          <summary>简介</summary>
+          <p className="mod-description">{description}</p>
+        </details>
+      )}
+      {mod.dependencies.length > 0 && (
+        <details className="resource-preview">
+          <summary>依赖与冲突</summary>
+          <dl className="save-fields">
+            {Object.entries(dependencyLabels).map(([kind, label]) => {
+              const dependencies = mod.dependencies.filter((dependency) => dependency.kind === kind);
+              return dependencies.length > 0 && (
+                <Fragment key={kind}>
+                  <dt>{label}</dt>
+                  <dd>
+                    <ul className="mod-dependencies">
+                      {dependencies.map(({ target, versions, side }, index) => (
+                        <li key={index}>
+                          {target}{versions.length > 0 && <> · {versions.join("；")}</>}
+                          {side && <> · {modEnvironment(side)}</>}
+                        </li>
+                      ))}
+                    </ul>
+                  </dd>
+                </Fragment>
+              );
+            })}
+          </dl>
+        </details>
+      )}
+    </div>
+  );
+}
+
 function ModInfo({ instancePath, item, onToggle }: {
   instancePath: string;
   item: ResourceFile;
@@ -547,34 +676,49 @@ function ModInfo({ instancePath, item, onToggle }: {
     return () => { active = false; };
   }, [instancePath, name]);
 
+  const mods = compatibility?.mods ?? [];
+  const title = mods.find((mod) => mod.name?.trim())?.name ?? name;
   return (
     <>
+      <p className="save-folder mod-title">
+        <ModIcon instancePath={instancePath} mod={item} />
+        <span>{title}</span>
+      </p>
       {onToggle && <ModToggle disabled={item.disabled} onToggle={onToggle} />}
-      <dl className="save-fields">
-        <dt>相对路径</dt>
-        <dd>{item.relativePath}</dd>
-        <dt>文件大小</dt>
-        <dd>{sizeFormat.format(item.sizeBytes)} 字节</dd>
-        {compatibility?.loaders.length === 0 && (
-          <>
-            <dt>加载器</dt>
-            <dd>未识别</dd>
-            <dt>Minecraft 版本</dt>
-            <dd>未声明</dd>
-          </>
+      <div className="save-field-columns mod-field-columns">
+        {mods.length > 0 && (
+          <div>
+            {mods.map((mod, index) => <ModMetadata key={index} mod={mod} showHeading={mods.length > 1} />)}
+          </div>
         )}
-        {compatibility?.loaders.map(({ loader, minecraft }) => (
-          <Fragment key={loader}>
-            <dt>加载器</dt>
-            <dd>{loader}</dd>
-            <dt>Minecraft 版本</dt>
-            <dd>{minecraft.length ? minecraft.join("；") : "未声明"}</dd>
-          </Fragment>
-        ))}
-      </dl>
-      {compatibility === undefined && <p role="status">正在读取模组兼容信息…</p>}
-      {compatibility === null && <p role="alert">无法读取模组兼容信息。</p>}
+        <dl className="save-fields">
+          {title !== name && <><dt>文件名</dt><dd>{name}</dd></>}
+          <dt>相对路径</dt>
+          <dd>{item.relativePath}</dd>
+          <dt>文件大小</dt>
+          <dd>{sizeFormat.format(item.sizeBytes)} 字节</dd>
+          {compatibility?.loaders.length === 0 && (
+            <>
+              <dt>加载器</dt>
+              <dd>未识别</dd>
+              <dt>Minecraft 版本</dt>
+              <dd>未声明</dd>
+            </>
+          )}
+          {compatibility?.loaders.map(({ loader, minecraft }) => (
+            <Fragment key={loader}>
+              <dt>加载器</dt>
+              <dd>{loader}</dd>
+              <dt>Minecraft 版本</dt>
+              <dd>{minecraft.length ? minecraft.join("；") : "未声明"}</dd>
+            </Fragment>
+          ))}
+        </dl>
+      </div>
+      {compatibility === undefined && <p role="status">正在读取模组元数据…</p>}
+      {compatibility === null && <p role="alert">无法读取模组元数据。</p>}
       {compatibility?.incomplete && <p role="alert">部分模组元数据无法读取。</p>}
+      {mods.map((mod, index) => <ModNotes key={index} mod={mod} showHeading={mods.length > 1} />)}
     </>
   );
 }
@@ -936,12 +1080,7 @@ function App() {
           <div className="panel-scroll" key={selection ? resourceKey(selection.item) : undefined} tabIndex={selection ? 0 : undefined}>
             {selection ? (
               <>
-                {category === "mods" && selection.item.kind === "file" && instancePath ? (
-                  <p className="save-folder mod-title">
-                    <ModIcon instancePath={instancePath} mod={selection.item} />
-                    <span>{selection.item.name}</span>
-                  </p>
-                ) : category !== "schematics" && <p className="save-folder">{selection.item.name}</p>}
+                {category === "saves" && <p className="save-folder">{selection.item.name}</p>}
                 <ResourceInfo
                   selection={selection}
                   instancePath={instancePath ?? ""}
