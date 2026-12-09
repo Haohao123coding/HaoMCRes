@@ -10,6 +10,18 @@ mod saves;
 mod schematics;
 
 #[tauri::command]
+async fn list_version_instances(
+    game_folder: String,
+) -> Result<Vec<resources::VersionInstance>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        resources::list_version_instances(std::path::Path::new(&game_folder))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn list_saves(instance_path: String) -> Result<Vec<saves::SaveSummary>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         saves::list_saves(std::path::Path::new(&instance_path))
@@ -221,6 +233,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             greet,
+            list_version_instances,
             list_saves,
             list_resource_files,
             set_mod_disabled,

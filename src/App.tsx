@@ -5,7 +5,8 @@ import "./App.css";
 import SaveMap from "./SaveMap";
 import SchematicPreview from "./SchematicPreview";
 
-type Instance = {
+type VersionInstance = {
+  name: string;
   folder: string;
 };
 
@@ -602,7 +603,9 @@ function ResourceInfo({ selection, instancePath, onEditSave, onRenameSchematic, 
 }
 
 function App() {
-  const [instance, setInstance] = useState<Instance | null>(null);
+  const [gameFolder, setGameFolder] = useState<{ path: string } | null>(null);
+  const [versionInstances, setVersionInstances] = useState<VersionInstance[]>([]);
+  const [versionFolder, setVersionFolder] = useState<string | null>(null);
   const [category, setCategory] = useState<ResourceCategory>("saves");
   const [showDebugInfo, setShowDebugInfo] = useState(false);
   const [resources, setResources] = useState<Resource[] | null>();
@@ -614,14 +617,35 @@ function App() {
   const workspaceRef = useRef<HTMLDivElement>(null);
   const resizeOffset = useRef(0);
   const resourceLabel = resourceLabels[category];
+  const instancePath = versionFolder ?? gameFolder?.path;
 
   useEffect(() => {
-    if (!instance) {
+    if (!gameFolder) {
       return;
     }
 
     let active = true;
-    readResources(instance.folder, category)
+    invoke<VersionInstance[]>("list_version_instances", { gameFolder: gameFolder.path })
+      .then((instances) => {
+        if (active) setVersionInstances(instances);
+      })
+      .catch((error) => {
+        if (active) {
+          console.error("Failed to discover version instances", error);
+          setError("无法读取版本实例列表。");
+        }
+      });
+
+    return () => { active = false; };
+  }, [gameFolder]);
+
+  useEffect(() => {
+    if (!instancePath) {
+      return;
+    }
+
+    let active = true;
+    readResources(instancePath, category)
       .then((items) => {
         if (active) setResources(items);
       })
@@ -633,14 +657,14 @@ function App() {
       });
 
     return () => { active = false; };
-  }, [instance, category]);
+  }, [gameFolder, instancePath, category]);
 
   function resetResources() {
     setResources(undefined);
     setSelection(null);
   }
 
-  async function chooseInstance() {
+  async function chooseGameFolder() {
     setIsChoosing(true);
     setError("");
 
@@ -654,7 +678,10 @@ function App() {
         return;
       }
 
-      setInstance({ folder: selected });
+      setGameFolder({ path: selected });
+      setVersionInstances([]);
+      setVersionFolder(null);
+      setError("");
       resetResources();
     } catch (error) {
       console.error("Failed to open the instance folder picker", error);
@@ -664,8 +691,11 @@ function App() {
     }
   }
 
-  function clearInstance() {
-    setInstance(null);
+  function clearGameFolder() {
+    setGameFolder(null);
+    setVersionInstances([]);
+    setVersionFolder(null);
+    setError("");
     resetResources();
   }
 
@@ -686,10 +716,10 @@ function App() {
   }
 
   async function editSave(edit: SaveEdit) {
-    if (!instance || selection?.item.kind !== "save") return;
+    if (!instancePath || selection?.item.kind !== "save") return;
     const item = selection.item;
     const details = await invoke<SaveDetails>("edit_save", {
-      instancePath: instance.folder,
+      instancePath,
       saveFolder: item.name,
       edit,
     });
@@ -709,10 +739,10 @@ function App() {
   }
 
   async function renameSchematic(name: string) {
-    if (!instance || category !== "schematics" || selection?.item.kind !== "file") return;
+    if (!instancePath || category !== "schematics" || selection?.item.kind !== "file") return;
     const item = selection.item;
     const updated = await invoke<ResourceFile>("rename_schematic", {
-      instancePath: instance.folder,
+      instancePath,
       relativePath: item.relativePath,
       name,
     });
@@ -720,10 +750,10 @@ function App() {
   }
 
   async function toggleMod() {
-    if (!instance || category !== "mods" || selection?.item.kind !== "file") return;
+    if (!instancePath || category !== "mods" || selection?.item.kind !== "file") return;
     const item = selection.item;
     const updated = await invoke<ResourceFile>("set_mod_disabled", {
-      instancePath: instance.folder,
+      instancePath,
       name: item.name,
       disabled: !item.disabled,
     });
@@ -773,20 +803,22 @@ function App() {
 
   return (
     <main className="app">
-      <header className="instance-bar">
-        <h1>已选游戏文件夹</h1>
-        <button type="button" onClick={chooseInstance} disabled={isChoosing}>
-          选择游戏文件夹
-        </button>
-        {instance && (
-          <>
-            <span className="instance-path" title={instance.folder}>{instance.folder}</span>
-            <button type="button" onClick={clearInstance}>
-              取消选择
-            </button>
-          </>
-        )}
-      </header>
+      <div>
+        <header className="instance-bar">
+          <h1>已选游戏文件夹</h1>
+          <button type="button" onClick={chooseGameFolder} disabled={isChoosing}>
+            选择游戏文件夹
+          </button>
+          {gameFolder && (
+            <>
+              <span className="instance-path" title={gameFolder.path}>{gameFolder.path}</span>
+              <button type="button" onClick={clearGameFolder}>
+                取消选择
+              </button>
+            </>
+          )}
+        </header>
+      </div>
       <hr className="section-divider" />
 
       <div
@@ -796,9 +828,26 @@ function App() {
         data-resizing={isResizing || undefined}
       >
         <section className="saves" id="save-list-panel" aria-label="资源列表">
+          <div className="select-picker instance-picker">
+            <select
+              className="workspace-select"
+              aria-label="选择实例"
+              value={versionFolder ?? ""}
+              onChange={(event) => {
+                setVersionFolder(event.target.value || null);
+                resetResources();
+              }}
+            >
+              <option value="">根目录</option>
+              {versionInstances.map(({ name, folder }) => (
+                <option key={folder} value={folder}>{name}</option>
+              ))}
+            </select>
+          </div>
+
           <div className="select-picker resource-picker">
             <select
-              className="resource-category"
+              className="workspace-select"
               aria-label="资源类型"
               value={category}
               onChange={(event) => {
@@ -811,9 +860,10 @@ function App() {
               ))}
             </select>
           </div>
-          <div className="panel-scroll" key={JSON.stringify([instance?.folder, category])}>
+
+          <div className="panel-scroll" key={JSON.stringify([instancePath, category])}>
             {error && <p role="alert">{error}</p>}
-            {!instance ? (
+            {!instancePath ? (
               <p>请先选择游戏文件夹。</p>
             ) : resources === undefined ? (
               <p role="status">正在读取{resourceLabel}…</p>
@@ -830,7 +880,7 @@ function App() {
                       aria-pressed={selection?.item === item}
                       className={item.kind === "file" && item.disabled ? "mod-disabled" : undefined}
                       title={item.kind === "file" ? item.relativePath : undefined}
-                      onClick={() => selectResource(instance.folder, item)}
+                      onClick={() => selectResource(instancePath, item)}
                     >
                       {item.name}
                       {item.kind === "save" && item.worldName && (
@@ -883,7 +933,7 @@ function App() {
                 {category !== "schematics" && <p className="save-folder">{selection.item.name}</p>}
                 <ResourceInfo
                   selection={selection}
-                  instancePath={instance?.folder ?? ""}
+                  instancePath={instancePath ?? ""}
                   onEditSave={editSave}
                   showDebugInfo={showDebugInfo}
                   onRenameSchematic={category === "schematics" ? renameSchematic : undefined}

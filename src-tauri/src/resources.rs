@@ -9,6 +9,37 @@ const DISABLED_SUFFIX: &str = ".disabled";
 const SCHEMATIC_DIRECTORIES: &[&str] = &["schematics", "blueprints"];
 pub(crate) static SCHEMATIC_EDIT_LOCK: Mutex<()> = Mutex::new(());
 
+#[derive(Serialize)]
+pub struct VersionInstance {
+    name: String,
+    folder: PathBuf,
+}
+
+pub fn list_version_instances(game_folder: &Path) -> io::Result<Vec<VersionInstance>> {
+    let entries = match fs::read_dir(game_folder.join("versions")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+
+    let mut instances = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let folder = entry.path();
+        if !["saves", "mods", "schematics"]
+            .iter()
+            .any(|directory| folder.join(directory).is_dir())
+        {
+            continue;
+        }
+        if let Ok(name) = entry.file_name().into_string() {
+            instances.push(VersionInstance { name, folder });
+        }
+    }
+    instances.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    Ok(instances)
+}
+
 fn schematic_extension(name: &str) -> Option<&str> {
     let (_, extension) = name.rsplit_once('.')?;
     match extension.to_ascii_lowercase().as_str() {
@@ -256,6 +287,36 @@ pub fn list_resource_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovers_only_versions_with_supported_resource_directories() {
+        let game = tempfile::tempdir().unwrap();
+        assert!(list_version_instances(game.path()).unwrap().is_empty());
+
+        for directory in [
+            "存档实例/saves",
+            "mods-only/mods",
+            "schematics-only/schematics",
+            "vanilla",
+            "blueprints-only/blueprints",
+            "nested/inner/saves",
+            "files-only",
+        ] {
+            fs::create_dir_all(game.path().join("versions").join(directory)).unwrap();
+        }
+        fs::write(game.path().join("versions/files-only/mods"), b"").unwrap();
+        fs::write(game.path().join("versions/vanilla/vanilla.json"), b"{}").unwrap();
+
+        let instances = list_version_instances(game.path()).unwrap();
+        assert_eq!(
+            instances
+                .iter()
+                .map(|instance| instance.name.as_str())
+                .collect::<Vec<_>>(),
+            ["mods-only", "schematics-only", "存档实例"]
+        );
+        assert_eq!(instances[2].folder, game.path().join("versions/存档实例"));
+    }
 
     #[test]
     fn renaming_schematic_keeps_directory_extension_and_contents() {
