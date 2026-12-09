@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "haomcres"
-version = "1.0.0-alpha.4"
+version = "1.0.0"
 dependencies = [
  "cesu8",
  "fastnbt",

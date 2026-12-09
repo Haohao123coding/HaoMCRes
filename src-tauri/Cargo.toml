@@ -1,6 +1,6 @@
 [package]
 name = "haomcres"
-version = "1.0.0-alpha.4"
+version = "1.0.0"
 description = "A resource manager for Minecraft: Java Edition"
 authors = ["Haohao123coding"]
 edition = "2024"
