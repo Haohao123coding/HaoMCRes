@@ -236,6 +236,9 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
   const blocksPerSample = chunkSide / sampleSide;
   const sample = Math.floor(localZ / blocksPerSample) * sampleSide + Math.floor(localX / blocksPerSample);
   const biome = surface?.biomes[sample];
+  const y = surface?.surfaceHeights[sample];
+  const sampleOffset = Math.floor(blocksPerSample / 2);
+  const approximateY = localX % blocksPerSample !== sampleOffset || localZ % blocksPerSample !== sampleOffset;
   const biomeName = biome && biomeNames ? (biomeNames[`biome.${biome.replace(/[:/]/g, ".")}`] || biome) : null;
   const dimensionOptions = new Set([...dimensions, spawnDimension, dimension]);
 
@@ -329,7 +332,7 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
           </div>
         )}
         <div className="resource-preview-readout">
-          <span>X: {x}　Z: {z}</span>
+          <span>X: {x}{y != null ? `　Y: ${approximateY ? "≈" : ""}${y}` : ""}　Z: {z}</span>
           {biomeName && <span>{biomeName}</span>}
           {chunk === "error" && <span>区块读取失败</span>}
         </div>

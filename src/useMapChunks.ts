@@ -5,6 +5,7 @@ export type MapChunk = { x: number; z: number; key: string };
 export type MapChunkSurface = {
   biomes: (string | null)[];
   colors: (number | null)[];
+  surfaceHeights: (number | null)[];
   northHeightDeltas: number[];
   northwestHeightDeltas: number[];
   water?: ({ color: number; depth: number; plant?: { color: number; depth: number } } | null)[];

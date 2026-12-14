@@ -25,6 +25,7 @@ const MAX_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
 pub struct MapChunkSurface {
     biomes: Vec<Option<String>>,
     colors: Vec<Option<u32>>,
+    surface_heights: Vec<Option<i32>>,
     north_height_deltas: Vec<i8>,
     northwest_height_deltas: Vec<i8>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -660,6 +661,7 @@ fn read_map_surface(
         colors,
         north_height_deltas: deltas(north_heights),
         northwest_height_deltas: deltas(northwest_heights),
+        surface_heights: heights,
         water,
     }))
 }
@@ -915,6 +917,7 @@ mod tests {
             (0, 0, 15),
             (1, 1, 15),
             (1, 2, 13),
+            (5, 5, 0),
             (0, 15, 14),
             (1, 15, 10),
             (15, 0, 12),
@@ -973,6 +976,10 @@ mod tests {
         assert_eq!(biomes[4].as_deref(), Some(names[1]));
         assert_eq!(biomes[8].as_deref(), Some(names[0]));
         assert!(map.colors.iter().all(Option::is_none));
+        assert_eq!(map.surface_heights.len(), COLUMN_COUNT);
+        assert_eq!(map.surface_heights[0], Some(-2));
+        assert_eq!(map.surface_heights[2], Some(-1));
+        assert_eq!(map.surface_heights[5 * CHUNK_SIDE + 5], None);
         assert_eq!(map.north_height_deltas[1], 0);
         assert_eq!(map.north_height_deltas[CHUNK_SIDE + 1], -1);
         assert_eq!(map.north_height_deltas[CHUNK_SIDE * 2 + 1], -2);
@@ -1002,6 +1009,8 @@ mod tests {
         let tile = overview[0].as_ref().unwrap().as_ref().unwrap();
         assert_eq!(tile.colors.len(), 64);
         assert_eq!(tile.biomes[0].as_deref(), Some(names[0]));
+        assert_eq!(tile.surface_heights.len(), 64);
+        assert_eq!(tile.surface_heights[0], Some(-2));
         assert_eq!(tile.north_height_deltas.len(), 64);
         assert_eq!(tile.north_height_deltas[0], -1);
         assert_eq!(tile.north_height_deltas[8], 3);
