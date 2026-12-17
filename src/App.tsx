@@ -59,6 +59,8 @@ const dependencyLabels = {
   breaks: "不兼容",
 };
 
+type WorldPack = { path: string; name: string | null; description: string | null };
+
 type SaveDetails = {
   name: string | null;
   version: string | null;
@@ -77,6 +79,8 @@ type SaveDetails = {
   timeTicks: string;
   lastPlayed: number | null;
   wasModded: boolean;
+  resourcePacks: WorldPack[] | null;
+  dataPacks: WorldPack[] | null;
 };
 
 type SaveClientResources = {
@@ -333,6 +337,28 @@ function SaveInfo({ details, folder, instancePath, onEdit, showDebugInfo }: {
         <dl className="save-fields">{fields.slice(0, midpoint)}</dl>
         <dl className="save-fields">{fields.slice(midpoint)}</dl>
       </div>
+      <dl className="save-fields">
+        {([
+          ["世界指定资源包", details.resourcePacks],
+          ["世界指定数据包", details.dataPacks],
+        ] as const).map(([label, packs]) => (
+          <Fragment key={label}>
+            <dt>{label}</dt>
+            <dd>
+              {packs === null ? "读取失败" : packs.length === 0 ? "无" : (
+                <ul className="save-pack-list">
+                  {packs.map(({ path, name, description }) => (
+                    <li key={path} title={path}>
+                      {name ?? path}
+                      {description && <span className="save-pack-description">{description}</span>}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </dd>
+          </Fragment>
+        ))}
+      </dl>
       {saving && <p role="status">正在保存存档设置…</p>}
       {error && <p role="alert">保存失败。{error}</p>}
       <SaveMap

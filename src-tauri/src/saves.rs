@@ -9,6 +9,7 @@ use std::{
 };
 
 const MAX_LEVEL_DATA_SIZE: u64 = 16 * 1024 * 1024;
+const MAX_PACK_METADATA_SIZE: u64 = 1024 * 1024;
 // 26.1 Snapshot 6 moved difficulty into the difficulty_settings compound.
 const DIFFICULTY_SETTINGS_DATA_VERSION: i32 = 4774;
 static SAVE_EDIT_LOCK: Mutex<()> = Mutex::new(());
@@ -59,6 +60,15 @@ pub struct SaveDetails {
     time_ticks: String,
     last_played: Option<i64>,
     was_modded: bool,
+    resource_packs: Option<Vec<WorldPack>>,
+    data_packs: Option<Vec<WorldPack>>,
+}
+
+#[derive(Serialize)]
+struct WorldPack {
+    path: String,
+    name: Option<String>,
+    description: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -203,12 +213,119 @@ fn parse_level(bytes: &[u8]) -> io::Result<LevelFile> {
 }
 
 pub fn read_save_details(instance_path: &Path, save_folder: &str) -> io::Result<SaveDetails> {
-    let level_bytes = read_level_bytes(&level_path(instance_path, save_folder)?)?;
+    let path = level_path(instance_path, save_folder)?;
+    let level_bytes = read_level_bytes(&path)?;
     let LevelFile { data } = parse_level(&level_bytes)?;
-    Ok(save_details(data))
+    Ok(save_details(data, &path))
 }
 
-fn save_details(data: LevelData) -> SaveDetails {
+fn read_zip_pack_metadata(path: &Path) -> Option<serde_json::Value> {
+    let mut archive = zip::ZipArchive::new(fs::File::open(path).ok()?).ok()?;
+    read_pack_metadata(archive.by_name("pack.mcmeta").ok()?)
+}
+
+fn read_pack_metadata(source: impl Read) -> Option<serde_json::Value> {
+    let mut text = String::new();
+    source
+        .take(MAX_PACK_METADATA_SIZE + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > MAX_PACK_METADATA_SIZE {
+        return None;
+    }
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
+fn pack_text(value: &serde_json::Value) -> Option<String> {
+    fn append(value: &serde_json::Value, text: &mut String) {
+        match value {
+            serde_json::Value::String(value) => text.push_str(value),
+            serde_json::Value::Array(parts) => {
+                for part in parts {
+                    append(part, text);
+                }
+            }
+            serde_json::Value::Object(object) => {
+                if let Some(content) = object
+                    .get("text")
+                    .or_else(|| object.get("fallback"))
+                    .or_else(|| object.get("translate"))
+                {
+                    append(content, text);
+                }
+                if let Some(extra) = object.get("extra") {
+                    append(extra, text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut text = String::new();
+    append(value, &mut text);
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn world_pack(path: String, metadata: Option<serde_json::Value>) -> WorldPack {
+    let pack = metadata.as_ref().and_then(|value| value.get("pack"));
+    WorldPack {
+        path,
+        name: pack
+            .and_then(|pack| pack.get("name"))
+            .and_then(pack_text)
+            .or_else(|| metadata.as_ref()?.get("name").and_then(pack_text)),
+        description: pack
+            .and_then(|pack| pack.get("description"))
+            .and_then(pack_text),
+    }
+}
+
+fn world_resource_packs(world: &Path) -> io::Result<Vec<WorldPack>> {
+    let mut packs = Vec::new();
+    for name in ["resourcepacks/resources.zip", "resources.zip"] {
+        let path = world.join(name);
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                packs.push(world_pack(name.to_owned(), read_zip_pack_metadata(&path)));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(packs)
+}
+
+fn world_data_packs(world: &Path) -> io::Result<Vec<WorldPack>> {
+    let entries = match fs::read_dir(world.join("datapacks")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut packs = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata_path = path.join("pack.mcmeta");
+        let metadata = if path.extension().is_some_and(|ext| ext == "zip") && path.is_file() {
+            read_zip_pack_metadata(&path)
+        } else if path.is_dir() && metadata_path.is_file() {
+            fs::File::open(metadata_path)
+                .ok()
+                .and_then(read_pack_metadata)
+        } else {
+            continue;
+        };
+        packs.push(world_pack(
+            entry.file_name().to_string_lossy().into_owned(),
+            metadata,
+        ));
+    }
+    packs.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    Ok(packs)
+}
+
+fn save_details(data: LevelData, level_path: &Path) -> SaveDetails {
     let settings = data.difficulty_settings.unwrap_or_default();
     let difficulty = settings.difficulty.unwrap_or_else(|| {
         match data.difficulty {
@@ -220,6 +337,7 @@ fn save_details(data: LevelData) -> SaveDetails {
         .to_owned()
     });
     let spawn = data.spawn.unwrap_or_default();
+    let world = level_path.with_file_name("");
     SaveDetails {
         name: data.level_name,
         version: data.version.and_then(|version| version.name),
@@ -253,6 +371,8 @@ fn save_details(data: LevelData) -> SaveDetails {
         time_ticks: data.time.unwrap_or_default().to_string(),
         last_played: data.last_played,
         was_modded: data.was_modded.unwrap_or_default() != 0,
+        resource_packs: world_resource_packs(&world).ok(),
+        data_packs: world_data_packs(&world).ok(),
     }
 }
 
@@ -369,7 +489,7 @@ pub fn edit_save(
     };
 
     if original[range.clone()] == replacement {
-        return Ok(save_details(data));
+        return Ok(save_details(data, &path));
     }
     let updated_size = original.len() - range.len() + replacement.len();
     if updated_size as u64 > MAX_LEVEL_DATA_SIZE {
@@ -382,7 +502,7 @@ pub fn edit_save(
     updated.extend_from_slice(&original[..range.start]);
     updated.extend_from_slice(&replacement);
     updated.extend_from_slice(&original[range.end..]);
-    let details = save_details(parse_level(&updated)?.data);
+    let details = save_details(parse_level(&updated)?.data, &path);
     let mut temporary = tempfile::NamedTempFile::new_in(path.with_file_name(""))?;
     let mut writer = GzEncoder::new(temporary.as_file_mut(), Compression::default());
     writer.write_all(&updated)?;
@@ -404,6 +524,81 @@ pub fn edit_save(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_pack_files_and_folders_in_the_selected_world() {
+        let instance = tempfile::tempdir().unwrap();
+        let level = level_path(instance.path(), "World").unwrap();
+        let world = level.parent().unwrap();
+        fs::create_dir_all(world).unwrap();
+        let mut writer = GzEncoder::new(fs::File::create(&level).unwrap(), Compression::default());
+        writer
+            .write_all(b"\x0a\x00\x00\x0a\x00\x04Data\x00\x00")
+            .unwrap();
+        writer.finish().unwrap();
+
+        let empty = read_save_details(instance.path(), "World").unwrap();
+        assert!(empty.resource_packs.unwrap().is_empty());
+        assert!(empty.data_packs.unwrap().is_empty());
+
+        fs::create_dir(world.join("resourcepacks")).unwrap();
+        let write_pack = |path: &str, metadata: &str| {
+            let mut archive = zip::ZipWriter::new(fs::File::create(world.join(path)).unwrap());
+            archive
+                .start_file("pack.mcmeta", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(metadata.as_bytes()).unwrap();
+            archive.finish().unwrap();
+        };
+        write_pack(
+            "resourcepacks/resources.zip",
+            r#"{"pack":{"name":"My Pack","description":{"text":"A world pack","extra":[" with textures"]}}}"#,
+        );
+        write_pack(
+            "resources.zip",
+            r#"{"pack":{"description":"Legacy textures"}}"#,
+        );
+        fs::create_dir_all(world.join("datapacks/folder-pack")).unwrap();
+        fs::write(
+            world.join("datapacks/folder-pack/pack.mcmeta"),
+            br#"{"pack":{"description":["First line\n",{"text":"Second line"}]}}"#,
+        )
+        .unwrap();
+        write_pack(
+            "datapacks/archive.zip",
+            r#"{"pack":{"name":"Archive Pack","description":"Pack from a ZIP"}}"#,
+        );
+        fs::write(world.join("datapacks/broken.zip"), []).unwrap();
+        fs::write(world.join("datapacks/readme.txt"), []).unwrap();
+        fs::create_dir(world.join("datapacks/other-folder")).unwrap();
+
+        let details = read_save_details(instance.path(), "World").unwrap();
+        let packs = details.resource_packs.unwrap();
+        assert_eq!(packs.len(), 2);
+        assert_eq!(packs[0].path, "resourcepacks/resources.zip");
+        assert_eq!(packs[0].name.as_deref(), Some("My Pack"));
+        assert_eq!(
+            packs[0].description.as_deref(),
+            Some("A world pack with textures")
+        );
+        assert_eq!(packs[1].path, "resources.zip");
+        assert_eq!(packs[1].name, None);
+        assert_eq!(packs[1].description.as_deref(), Some("Legacy textures"));
+        let packs = details.data_packs.unwrap();
+        assert_eq!(packs.len(), 3);
+        assert_eq!(packs[0].path, "archive.zip");
+        assert_eq!(packs[0].name.as_deref(), Some("Archive Pack"));
+        assert_eq!(packs[0].description.as_deref(), Some("Pack from a ZIP"));
+        assert_eq!(packs[1].path, "broken.zip");
+        assert_eq!(packs[1].name, None);
+        assert_eq!(packs[1].description, None);
+        assert_eq!(packs[2].path, "folder-pack");
+        assert_eq!(packs[2].name, None);
+        assert_eq!(
+            packs[2].description.as_deref(),
+            Some("First line\nSecond line")
+        );
+    }
 
     #[test]
     fn rename_preserves_nbt_and_supports_missing_name() {
@@ -449,6 +644,8 @@ mod tests {
 
     #[test]
     fn reads_was_modded_and_defaults_to_false() {
+        let world = tempfile::tempdir().unwrap();
+        let path = world.path().join("level.dat");
         for (tag, expected) in [
             (&b""[..], false),
             (&b"\x01\x00\x09WasModded\x00"[..], false),
@@ -456,7 +653,7 @@ mod tests {
         ] {
             let bytes = [&b"\x0a\x00\x00\x0a\x00\x04Data"[..], tag, b"\x00\x00"].concat();
             assert_eq!(
-                save_details(parse_level(&bytes).unwrap().data).was_modded,
+                save_details(parse_level(&bytes).unwrap().data, &path).was_modded,
                 expected
             );
         }

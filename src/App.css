@@ -552,6 +552,17 @@ body {
   margin: 0;
 }
 
+.save-pack-list {
+  margin: 0;
+  padding-inline-start: 1.25rem;
+  overflow-wrap: anywhere;
+}
+
+.save-pack-description {
+  display: block;
+  white-space: pre-wrap;
+}
+
 .save-name {
   display: flex;
   align-items: baseline;
