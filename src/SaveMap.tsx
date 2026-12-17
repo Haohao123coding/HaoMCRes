@@ -9,6 +9,7 @@ const initialBlockSize = 16;
 const minBlockSize = 0.5;
 const maxBlockSize = 128;
 const coordinateLimit = 30_000_000;
+const maxLoadingIndicators = 32;
 const dimensionNames = new Map([
   ["minecraft:overworld", "主世界"],
   ["minecraft:the_nether", "下界"],
@@ -241,6 +242,7 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
   const approximateY = localX % blocksPerSample !== sampleOffset || localZ % blocksPerSample !== sampleOffset;
   const biomeName = biome && biomeNames ? (biomeNames[`biome.${biome.replace(/[:/]/g, ".")}`] || biome) : null;
   const dimensionOptions = new Set([...dimensions, spawnDimension, dimension]);
+  let loadingIndicators = 0;
 
   return (
     <details className="resource-preview" onToggle={(event) => onOpenChange(event.currentTarget.open)}>
@@ -314,7 +316,10 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
             {visibleChunks.map((tile) => {
               const result = mapChunks.get(tile.key);
               if (result !== undefined && result !== "error") return null;
-              if (compactTiles && result === undefined) return null;
+              if (result === undefined) {
+                if (compactTiles || loadingIndicators >= maxLoadingIndicators) return null;
+                loadingIndicators++;
+              }
 
               return (
                 <span
