@@ -7,6 +7,8 @@ use std::{
 };
 
 const DISABLED_SUFFIX: &str = ".disabled";
+const BACKUP_DIRECTORY: &str = "backups";
+const CRASH_REPORT_DIRECTORY: &str = "crash-reports";
 const SCHEMATIC_DIRECTORIES: &[&str] = &["schematics", "blueprints"];
 pub(crate) static SCHEMATIC_EDIT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -27,9 +29,16 @@ pub fn list_version_instances(game_folder: &Path) -> io::Result<Vec<VersionInsta
     for entry in entries {
         let entry = entry?;
         let folder = entry.path();
-        if !["saves", "mods", "schematics", RESOURCE_PACK_DIRECTORY]
-            .iter()
-            .any(|directory| folder.join(directory).is_dir())
+        if ![
+            "saves",
+            "mods",
+            "schematics",
+            RESOURCE_PACK_DIRECTORY,
+            BACKUP_DIRECTORY,
+            CRASH_REPORT_DIRECTORY,
+        ]
+        .iter()
+        .any(|directory| folder.join(directory).is_dir())
         {
             continue;
         }
@@ -150,6 +159,9 @@ pub fn rename_schematic(
 pub enum ResourceKind {
     Mods,
     Schematics,
+    Backups,
+    #[serde(rename = "crash-reports")]
+    CrashReports,
 }
 
 #[derive(Serialize)]
@@ -232,6 +244,8 @@ pub fn list_resource_files(
     let directories: &[&str] = match kind {
         ResourceKind::Mods => &["mods"],
         ResourceKind::Schematics => SCHEMATIC_DIRECTORIES,
+        ResourceKind::Backups => &[BACKUP_DIRECTORY],
+        ResourceKind::CrashReports => &[CRASH_REPORT_DIRECTORY],
     };
     let mut pending: Vec<_> = directories
         .iter()
@@ -261,6 +275,7 @@ pub fn list_resource_files(
             let matches = match kind {
                 ResourceKind::Mods => mod_state.is_some(),
                 ResourceKind::Schematics => schematic_extension(&name).is_some(),
+                ResourceKind::Backups | ResourceKind::CrashReports => true,
             };
             if matches {
                 files.push(ResourceFile {
@@ -296,6 +311,8 @@ mod tests {
 
         for directory in [
             "存档实例/saves",
+            "backups-only/backups",
+            "crash-reports-only/crash-reports",
             "mods-only/mods",
             "resourcepacks-only/resourcepacks",
             "schematics-only/schematics",
@@ -315,9 +332,38 @@ mod tests {
                 .iter()
                 .map(|instance| instance.name.as_str())
                 .collect::<Vec<_>>(),
-            ["mods-only", "resourcepacks-only", "schematics-only", "存档实例"]
+            [
+                "backups-only",
+                "crash-reports-only",
+                "mods-only",
+                "resourcepacks-only",
+                "schematics-only",
+                "存档实例",
+            ]
         );
-        assert_eq!(instances[3].folder, game.path().join("versions/存档实例"));
+        assert_eq!(instances[5].folder, game.path().join("versions/存档实例"));
+    }
+
+    #[test]
+    fn lists_backup_and_crash_report_file_sizes() {
+        let instance = tempfile::tempdir().unwrap();
+        for (directory, name, contents) in [
+            ("backups", "世界备份.zip", "backup contents"),
+            ("crash-reports", "crash-2026-12-22-client.txt", "crash report"),
+        ] {
+            let kind = serde_json::from_value(serde_json::json!(directory)).unwrap();
+            assert!(list_resource_files(instance.path(), kind).unwrap().is_empty());
+
+            let root = instance.path().join(directory);
+            fs::create_dir_all(root.join("subdirectory")).unwrap();
+            fs::write(root.join("subdirectory/ignored.txt"), "").unwrap();
+            fs::write(root.join(name), contents).unwrap();
+
+            let files = list_resource_files(instance.path(), kind).unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].name, name);
+            assert_eq!(files[0].size_bytes, contents.len() as u64);
+        }
     }
 
     #[test]

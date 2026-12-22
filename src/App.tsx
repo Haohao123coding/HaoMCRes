@@ -12,7 +12,14 @@ type VersionInstance = {
   folder: string;
 };
 
-const resourceLabels = { saves: "存档", mods: "模组", resourcepacks: "资源包", schematics: "投影" };
+const resourceLabels = {
+  saves: "存档",
+  mods: "模组",
+  resourcepacks: "资源包",
+  schematics: "投影",
+  backups: "游戏备份",
+  "crash-reports": "崩溃报告",
+};
 type ResourceCategory = keyof typeof resourceLabels;
 type ResourceFile = { name: string; relativePath: string; sizeBytes: number; disabled: boolean };
 type SaveSummary = { name: string; worldName: string | null };
@@ -826,9 +833,10 @@ function ResourcePackInfo({ instancePath, item }: { instancePath: string; item: 
   );
 }
 
-function ResourceInfo({ selection, instancePath, onEditSave, onRenameSchematic, onToggleMod, showDebugInfo }: {
+function ResourceInfo({ selection, instancePath, category, onEditSave, onRenameSchematic, onToggleMod, showDebugInfo }: {
   selection: SelectedResource;
   instancePath: string;
+  category: ResourceCategory;
   onEditSave: (edit: SaveEdit) => Promise<void>;
   showDebugInfo: boolean;
   onRenameSchematic?: (name: string) => Promise<void>;
@@ -839,6 +847,16 @@ function ResourceInfo({ selection, instancePath, onEditSave, onRenameSchematic, 
     return <ResourcePackInfo instancePath={instancePath} item={item} />;
   }
   if (item.kind === "file") {
+    if (category === "backups" || category === "crash-reports") {
+      return (
+        <dl className="save-fields">
+          <dt>文件名</dt>
+          <dd>{item.name}</dd>
+          <dt>文件大小</dt>
+          <dd>{sizeFormat.format(item.sizeBytes)} 字节</dd>
+        </dl>
+      );
+    }
     if (onRenameSchematic) {
       return <SchematicInfo instancePath={instancePath} item={item} onRename={onRenameSchematic} />;
     }
@@ -1130,7 +1148,9 @@ function App() {
                       type="button"
                       aria-pressed={selection?.item === item}
                       className={item.kind === "file" && item.disabled ? "mod-disabled" : undefined}
-                      title={item.kind !== "save" ? item.relativePath : undefined}
+                      title={item.kind !== "save" && category !== "backups" && category !== "crash-reports"
+                        ? item.relativePath
+                        : undefined}
                       onClick={() => selectResource(instancePath, item)}
                     >
                       {category === "mods" && item.kind === "file" ? (
@@ -1190,6 +1210,7 @@ function App() {
                 <ResourceInfo
                   selection={selection}
                   instancePath={instancePath ?? ""}
+                  category={category}
                   onEditSave={editSave}
                   showDebugInfo={showDebugInfo}
                   onRenameSchematic={category === "schematics" ? renameSchematic : undefined}
