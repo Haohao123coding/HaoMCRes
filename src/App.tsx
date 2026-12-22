@@ -12,11 +12,23 @@ type VersionInstance = {
   folder: string;
 };
 
-const resourceLabels = { saves: "存档", mods: "模组", schematics: "投影" };
+const resourceLabels = { saves: "存档", mods: "模组", resourcepacks: "资源包", schematics: "投影" };
 type ResourceCategory = keyof typeof resourceLabels;
 type ResourceFile = { name: string; relativePath: string; sizeBytes: number; disabled: boolean };
 type SaveSummary = { name: string; worldName: string | null };
-type Resource = (SaveSummary & { kind: "save" }) | (ResourceFile & { kind: "file" });
+type ResourcePack = { name: string; relativePath: string; sizeBytes: number | null };
+type Resource =
+  | (SaveSummary & { kind: "save" })
+  | (ResourceFile & { kind: "file" })
+  | (ResourcePack & { kind: "pack" });
+type ResourcePackDetails = {
+  name: string | null;
+  description: string | null;
+  packFormat: number | null;
+  supportedFormats: string | null;
+  minFormat: string | null;
+  maxFormat: string | null;
+};
 type SchematicDetails = {
   sizeBytes: number;
   modifiedAt: number | null;
@@ -137,6 +149,11 @@ async function readResources(instancePath: string, category: ResourceCategory): 
   if (category === "saves") {
     const saves = await invoke<SaveSummary[]>("list_saves", { instancePath });
     return saves.map((save) => ({ ...save, kind: "save" }));
+  }
+
+  if (category === "resourcepacks") {
+    const packs = await invoke<ResourcePack[]>("list_resource_packs", { instancePath });
+    return packs.map((pack): Resource => ({ ...pack, kind: "pack" })).sort(compareResourceFiles);
   }
 
   const files = await invoke<ResourceFile[]>("list_resource_files", { instancePath, kind: category });
@@ -749,6 +766,66 @@ function ModInfo({ instancePath, item, onToggle }: {
   );
 }
 
+function ResourcePackInfo({ instancePath, item }: { instancePath: string; item: ResourcePack }) {
+  const [details, setDetails] = useState<ResourcePackDetails | null>();
+  const { name } = item;
+
+  useEffect(() => {
+    let active = true;
+    invoke<ResourcePackDetails>("read_resource_pack_details", { instancePath, name })
+      .then((result) => { if (active) setDetails(result); })
+      .catch((error) => {
+        if (active) {
+          console.error("Failed to read resource pack details", error);
+          setDetails(null);
+        }
+      });
+    return () => { active = false; };
+  }, [instancePath, name]);
+
+  const formats = [
+    ["格式版本", details?.packFormat],
+    ["支持的格式范围", details?.supportedFormats],
+    ["最低格式版本", details?.minFormat],
+    ["最高格式版本", details?.maxFormat],
+  ] as const;
+
+  return (
+    <>
+      <p className="save-folder">{details?.name ?? name}</p>
+      <dl className="save-fields">
+        <dt>相对路径</dt>
+        <dd>{item.relativePath}</dd>
+        <dt>类型</dt>
+        <dd>{item.sizeBytes === null ? "文件夹" : "ZIP 压缩包"}</dd>
+        {item.sizeBytes !== null && (
+          <>
+            <dt>文件大小</dt>
+            <dd>{sizeFormat.format(item.sizeBytes)} 字节</dd>
+          </>
+        )}
+        {formats.map(([label, value]) => value != null && (
+          <Fragment key={label}>
+            <dt>{label}</dt>
+            <dd>{value}</dd>
+          </Fragment>
+        ))}
+        {details && formats.every(([, value]) => value == null) && (
+          <><dt>格式版本</dt><dd>未声明</dd></>
+        )}
+        {details?.description && (
+          <>
+            <dt>简介</dt>
+            <dd className="save-pack-description">{details.description}</dd>
+          </>
+        )}
+      </dl>
+      {details === undefined && <p role="status">正在读取 pack.mcmeta…</p>}
+      {details === null && <p role="alert">无法读取该资源包的 pack.mcmeta。</p>}
+    </>
+  );
+}
+
 function ResourceInfo({ selection, instancePath, onEditSave, onRenameSchematic, onToggleMod, showDebugInfo }: {
   selection: SelectedResource;
   instancePath: string;
@@ -758,6 +835,9 @@ function ResourceInfo({ selection, instancePath, onEditSave, onRenameSchematic, 
   onToggleMod?: () => Promise<void>;
 }) {
   const { item, details } = selection;
+  if (item.kind === "pack") {
+    return <ResourcePackInfo instancePath={instancePath} item={item} />;
+  }
   if (item.kind === "file") {
     if (onRenameSchematic) {
       return <SchematicInfo instancePath={instancePath} item={item} onRename={onRenameSchematic} />;
@@ -873,7 +953,7 @@ function App() {
   async function selectResource(instancePath: string, item: Resource) {
     const nextSelection: SelectedResource = { item };
     setSelection(nextSelection);
-    if (item.kind === "file") {
+    if (item.kind !== "save") {
       return;
     }
 
@@ -1050,7 +1130,7 @@ function App() {
                       type="button"
                       aria-pressed={selection?.item === item}
                       className={item.kind === "file" && item.disabled ? "mod-disabled" : undefined}
-                      title={item.kind === "file" ? item.relativePath : undefined}
+                      title={item.kind !== "save" ? item.relativePath : undefined}
                       onClick={() => selectResource(instancePath, item)}
                     >
                       {category === "mods" && item.kind === "file" ? (

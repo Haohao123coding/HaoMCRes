@@ -1,3 +1,4 @@
+use crate::packs::RESOURCE_PACK_DIRECTORY;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -26,7 +27,7 @@ pub fn list_version_instances(game_folder: &Path) -> io::Result<Vec<VersionInsta
     for entry in entries {
         let entry = entry?;
         let folder = entry.path();
-        if !["saves", "mods", "schematics"]
+        if !["saves", "mods", "schematics", RESOURCE_PACK_DIRECTORY]
             .iter()
             .any(|directory| folder.join(directory).is_dir())
         {
@@ -296,6 +297,7 @@ mod tests {
         for directory in [
             "存档实例/saves",
             "mods-only/mods",
+            "resourcepacks-only/resourcepacks",
             "schematics-only/schematics",
             "vanilla",
             "blueprints-only/blueprints",
@@ -313,9 +315,9 @@ mod tests {
                 .iter()
                 .map(|instance| instance.name.as_str())
                 .collect::<Vec<_>>(),
-            ["mods-only", "schematics-only", "存档实例"]
+            ["mods-only", "resourcepacks-only", "schematics-only", "存档实例"]
         );
-        assert_eq!(instances[2].folder, game.path().join("versions/存档实例"));
+        assert_eq!(instances[3].folder, game.path().join("versions/存档实例"));
     }
 
     #[test]

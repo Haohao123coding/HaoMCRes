@@ -1,4 +1,5 @@
 use crate::nbt::tag_range;
+use crate::packs::{pack_name, pack_text, read_pack_metadata, read_zip_pack_metadata};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -9,7 +10,6 @@ use std::{
 };
 
 const MAX_LEVEL_DATA_SIZE: u64 = 16 * 1024 * 1024;
-const MAX_PACK_METADATA_SIZE: u64 = 1024 * 1024;
 // 26.1 Snapshot 6 moved difficulty into the difficulty_settings compound.
 const DIFFICULTY_SETTINGS_DATA_VERSION: i32 = 4774;
 static SAVE_EDIT_LOCK: Mutex<()> = Mutex::new(());
@@ -219,61 +219,11 @@ pub fn read_save_details(instance_path: &Path, save_folder: &str) -> io::Result<
     Ok(save_details(data, &path))
 }
 
-fn read_zip_pack_metadata(path: &Path) -> Option<serde_json::Value> {
-    let mut archive = zip::ZipArchive::new(fs::File::open(path).ok()?).ok()?;
-    read_pack_metadata(archive.by_name("pack.mcmeta").ok()?)
-}
-
-fn read_pack_metadata(source: impl Read) -> Option<serde_json::Value> {
-    let mut text = String::new();
-    source
-        .take(MAX_PACK_METADATA_SIZE + 1)
-        .read_to_string(&mut text)
-        .ok()?;
-    if text.len() as u64 > MAX_PACK_METADATA_SIZE {
-        return None;
-    }
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
-}
-
-fn pack_text(value: &serde_json::Value) -> Option<String> {
-    fn append(value: &serde_json::Value, text: &mut String) {
-        match value {
-            serde_json::Value::String(value) => text.push_str(value),
-            serde_json::Value::Array(parts) => {
-                for part in parts {
-                    append(part, text);
-                }
-            }
-            serde_json::Value::Object(object) => {
-                if let Some(content) = object
-                    .get("text")
-                    .or_else(|| object.get("fallback"))
-                    .or_else(|| object.get("translate"))
-                {
-                    append(content, text);
-                }
-                if let Some(extra) = object.get("extra") {
-                    append(extra, text);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut text = String::new();
-    append(value, &mut text);
-    (!text.trim().is_empty()).then_some(text)
-}
-
 fn world_pack(path: String, metadata: Option<serde_json::Value>) -> WorldPack {
     let pack = metadata.as_ref().and_then(|value| value.get("pack"));
     WorldPack {
         path,
-        name: pack
-            .and_then(|pack| pack.get("name"))
-            .and_then(pack_text)
-            .or_else(|| metadata.as_ref()?.get("name").and_then(pack_text)),
+        name: metadata.as_ref().and_then(pack_name),
         description: pack
             .and_then(|pack| pack.get("description"))
             .and_then(pack_text),

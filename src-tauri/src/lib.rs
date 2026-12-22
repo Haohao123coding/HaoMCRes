@@ -5,6 +5,7 @@ mod map_textures;
 mod map_tints;
 mod mods;
 mod nbt;
+mod packs;
 mod resources;
 mod saves;
 mod schematics;
@@ -38,6 +39,29 @@ async fn list_resource_files(
 ) -> Result<Vec<resources::ResourceFile>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         resources::list_resource_files(std::path::Path::new(&instance_path), kind)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn list_resource_packs(instance_path: String) -> Result<Vec<packs::ResourcePack>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        packs::list_resource_packs(std::path::Path::new(&instance_path))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn read_resource_pack_details(
+    instance_path: String,
+    name: String,
+) -> Result<packs::ResourcePackDetails, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        packs::read_resource_pack_details(std::path::Path::new(&instance_path), &name)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -250,6 +274,8 @@ pub fn run() {
             list_version_instances,
             list_saves,
             list_resource_files,
+            list_resource_packs,
+            read_resource_pack_details,
             set_mod_disabled,
             read_mod_compatibility,
             read_mod_icon,

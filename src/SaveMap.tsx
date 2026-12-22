@@ -306,7 +306,6 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
             blockSize={blockSize}
             worldX={worldX}
             worldZ={worldZ}
-            visible={visibleChunks}
             chunks={mapChunks}
             slopeMode={slopeMode}
           />
