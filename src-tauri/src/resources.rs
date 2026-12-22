@@ -1,7 +1,8 @@
 use crate::packs::RESOURCE_PACK_DIRECTORY;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
     sync::Mutex,
 };
@@ -9,6 +10,8 @@ use std::{
 const DISABLED_SUFFIX: &str = ".disabled";
 const BACKUP_DIRECTORY: &str = "backups";
 const CRASH_REPORT_DIRECTORY: &str = "crash-reports";
+const LATEST_LOG_PATH: &str = "logs/latest.log";
+const LOG_PAGE_BYTES: usize = 128 * 1024;
 const SCHEMATIC_DIRECTORIES: &[&str] = &["schematics", "blueprints"];
 pub(crate) static SCHEMATIC_EDIT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -39,6 +42,7 @@ pub fn list_version_instances(game_folder: &Path) -> io::Result<Vec<VersionInsta
         ]
         .iter()
         .any(|directory| folder.join(directory).is_dir())
+            && !folder.join(LATEST_LOG_PATH).is_file()
         {
             continue;
         }
@@ -252,6 +256,19 @@ pub fn list_resource_files(
         .map(|directory| instance_path.join(directory))
         .collect();
     let mut files = Vec::new();
+    if matches!(kind, ResourceKind::CrashReports) {
+        match fs::symlink_metadata(instance_path.join(LATEST_LOG_PATH)) {
+            Ok(metadata) if metadata.is_file() => files.push(ResourceFile {
+                name: "latest.log".to_owned(),
+                relative_path: LATEST_LOG_PATH.to_owned(),
+                size_bytes: metadata.len(),
+                disabled: false,
+            }),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
     while let Some(directory) = pending.pop() {
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
@@ -298,6 +315,78 @@ pub fn list_resource_files(
             .then_with(|| left.relative_path.cmp(&right.relative_path))
     });
     Ok(files)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameLogPage {
+    text: String,
+    next_offset: Option<u64>,
+}
+
+pub fn read_game_log_page(
+    instance_path: &Path,
+    relative_path: &Path,
+    offset: u64,
+) -> io::Result<GameLogPage> {
+    let mut parts = relative_path.components();
+    let is_crash_report = matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(Component::Normal(directory)), Some(Component::Normal(name)), None)
+            if directory == CRASH_REPORT_DIRECTORY
+                && !(cfg!(windows) && name.to_string_lossy().contains(':'))
+    );
+    if relative_path != Path::new(LATEST_LOG_PATH) && !is_crash_report {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "无效的日志文件路径。",
+        ));
+    }
+
+    let path = instance_path.join(relative_path);
+    if !fs::symlink_metadata(&path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "日志路径不是普通文件。",
+        ));
+    }
+
+    let mut file = fs::File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.take(LOG_PAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+
+    let mut end = bytes.len().min(LOG_PAGE_BYTES);
+    if end < bytes.len() {
+        if let Some(newline) = bytes[..end].iter().rposition(|&byte| byte == b'\n') {
+            end = newline + 1;
+        } else {
+            // Leave any character spanning the byte limit for the next page.
+            while end > LOG_PAGE_BYTES - 3 && bytes[end] & 0b1100_0000 == 0b1000_0000 {
+                end -= 1;
+            }
+        }
+    }
+
+    let mut text = String::with_capacity(end);
+    for chunk in bytes[..end].utf8_chunks() {
+        let valid = chunk.valid();
+        let valid = if offset == 0 && text.is_empty() {
+            valid.strip_prefix('\u{feff}').unwrap_or(valid)
+        } else {
+            valid
+        };
+        text.push_str(valid);
+        if !chunk.invalid().is_empty() {
+            text.push('?');
+        }
+    }
+    if text.contains('\0') {
+        text = text.replace('\0', "?");
+    }
+    let next_offset = (end < bytes.len()).then(|| offset + end as u64);
+    Ok(GameLogPage { text, next_offset })
 }
 
 #[cfg(test)]
@@ -363,6 +452,94 @@ mod tests {
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].name, name);
             assert_eq!(files[0].size_bytes, contents.len() as u64);
+        }
+    }
+
+    #[test]
+    fn latest_log_is_available_with_or_without_crash_reports() {
+        let game = tempfile::tempdir().unwrap();
+        let instance = game.path().join("versions/logs-only");
+        fs::create_dir_all(instance.join("logs")).unwrap();
+        fs::write(instance.join(LATEST_LOG_PATH), b"log contents").unwrap();
+        fs::write(instance.join("logs/older.log.gz"), b"older log").unwrap();
+
+        assert_eq!(
+            list_version_instances(game.path()).unwrap()[0].folder,
+            instance
+        );
+        let files = list_resource_files(&instance, ResourceKind::CrashReports).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "latest.log");
+        assert_eq!(files[0].relative_path, LATEST_LOG_PATH);
+        assert_eq!(files[0].size_bytes, 12);
+
+        fs::create_dir(instance.join(CRASH_REPORT_DIRECTORY)).unwrap();
+        fs::write(instance.join("crash-reports/crash.txt"), b"report").unwrap();
+        let files = list_resource_files(&instance, ResourceKind::CrashReports).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|file| file.name == "crash.txt"));
+        assert!(
+            files
+                .iter()
+                .any(|file| file.relative_path == LATEST_LOG_PATH)
+        );
+    }
+
+    #[test]
+    fn reads_game_logs_in_pages_without_splitting_lines_or_characters() {
+        let instance = tempfile::tempdir().unwrap();
+        fs::create_dir(instance.path().join("logs")).unwrap();
+        fs::create_dir(instance.path().join(CRASH_REPORT_DIRECTORY)).unwrap();
+
+        let latest = Path::new(LATEST_LOG_PATH);
+        let first_line = format!("\u{feff}{}\r\n", "a".repeat(LOG_PAGE_BYTES - 6));
+        let second_line = "第二行\n";
+        fs::write(
+            instance.path().join(latest),
+            format!("{first_line}{second_line}"),
+        )
+        .unwrap();
+        let first = read_game_log_page(instance.path(), latest, 0).unwrap();
+        assert_eq!(first.text, first_line.trim_start_matches('\u{feff}'));
+        assert_eq!(first.next_offset, Some(first_line.len() as u64));
+        let second =
+            read_game_log_page(instance.path(), latest, first.next_offset.unwrap()).unwrap();
+        assert_eq!(second.text, second_line);
+        assert_eq!(second.next_offset, None);
+
+        let crash = Path::new("crash-reports/report.txt");
+        let prefix = format!("?{}", "x".repeat(LOG_PAGE_BYTES - 2));
+        let mut bytes = format!("{prefix}中文").into_bytes();
+        bytes[0] = 0xff;
+        fs::write(instance.path().join(crash), bytes).unwrap();
+        let first = read_game_log_page(instance.path(), crash, 0).unwrap();
+        assert_eq!(first.text, prefix);
+        assert_eq!(first.next_offset, Some(prefix.len() as u64));
+        let second =
+            read_game_log_page(instance.path(), crash, first.next_offset.unwrap()).unwrap();
+        assert_eq!(second.text, "中文");
+        assert_eq!(second.next_offset, None);
+    }
+
+    #[test]
+    fn game_log_preview_replaces_invalid_bytes_and_rejects_paths_outside_game_logs() {
+        let instance = tempfile::tempdir().unwrap();
+        fs::create_dir(instance.path().join(CRASH_REPORT_DIRECTORY)).unwrap();
+        let report = Path::new("crash-reports/report.txt");
+        let mut bytes = b"invalid\xff and null\0, valid: ".to_vec();
+        bytes.extend_from_slice("中文�".as_bytes());
+        fs::write(instance.path().join(report), bytes).unwrap();
+        let page = read_game_log_page(instance.path(), report, 0).unwrap();
+        assert_eq!(page.text, "invalid? and null?, valid: 中文�");
+        for path in [
+            "logs/old.log",
+            "crash-reports/../private.txt",
+            "private.txt",
+        ] {
+            let error = read_game_log_page(instance.path(), Path::new(path), 0)
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
     }
 

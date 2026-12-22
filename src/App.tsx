@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Fragment, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import "./App.css";
+import GameLogPreview from "./GameLogPreview";
 import ModIcon from "./ModIcon";
 import SaveMap from "./SaveMap";
 import SchematicPreview from "./SchematicPreview";
@@ -18,7 +19,7 @@ const resourceLabels = {
   resourcepacks: "资源包",
   schematics: "投影",
   backups: "游戏备份",
-  "crash-reports": "崩溃报告",
+  "crash-reports": "游戏日志",
 };
 type ResourceCategory = keyof typeof resourceLabels;
 type ResourceFile = { name: string; relativePath: string; sizeBytes: number; disabled: boolean };
@@ -165,6 +166,12 @@ async function readResources(instancePath: string, category: ResourceCategory): 
 
   const files = await invoke<ResourceFile[]>("list_resource_files", { instancePath, kind: category });
   const items = files.map((file): Resource => ({ ...file, kind: "file" }));
+  if (category === "crash-reports") {
+    const isLatestLog = (item: Resource) => resourceKey(item) === "logs/latest.log";
+    return items.sort((left, right) =>
+      Number(isLatestLog(right)) - Number(isLatestLog(left)) || compareResourceFiles(left, right)
+    );
+  }
   return items.sort(compareResourceFiles);
 }
 
@@ -849,12 +856,17 @@ function ResourceInfo({ selection, instancePath, category, onEditSave, onRenameS
   if (item.kind === "file") {
     if (category === "backups" || category === "crash-reports") {
       return (
-        <dl className="save-fields">
-          <dt>文件名</dt>
-          <dd>{item.name}</dd>
-          <dt>文件大小</dt>
-          <dd>{sizeFormat.format(item.sizeBytes)} 字节</dd>
-        </dl>
+        <>
+          <dl className="save-fields">
+            <dt>文件名</dt>
+            <dd>{item.name}</dd>
+            <dt>文件大小</dt>
+            <dd>{sizeFormat.format(item.sizeBytes)} 字节</dd>
+          </dl>
+          {category === "crash-reports" && (
+            <GameLogPreview instancePath={instancePath} relativePath={item.relativePath} />
+          )}
+        </>
       );
     }
     if (onRenameSchematic) {

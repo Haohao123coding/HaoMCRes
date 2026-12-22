@@ -46,6 +46,24 @@ async fn list_resource_files(
 }
 
 #[tauri::command]
+async fn read_game_log_page(
+    instance_path: String,
+    relative_path: String,
+    offset: u64,
+) -> Result<resources::GameLogPage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        resources::read_game_log_page(
+            std::path::Path::new(&instance_path),
+            std::path::Path::new(&relative_path),
+            offset,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn list_resource_packs(instance_path: String) -> Result<Vec<packs::ResourcePack>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         packs::list_resource_packs(std::path::Path::new(&instance_path))
@@ -274,6 +292,7 @@ pub fn run() {
             list_version_instances,
             list_saves,
             list_resource_files,
+            read_game_log_page,
             list_resource_packs,
             read_resource_pack_details,
             set_mod_disabled,
