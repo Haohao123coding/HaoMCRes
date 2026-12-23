@@ -4,6 +4,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { Fragment, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import "./App.css";
 import GameLogPreview from "./GameLogPreview";
+import GameOptions, { gameOptionCategories, type GameOption, type GameOptionCategory } from "./GameOptions";
 import ModIcon from "./ModIcon";
 import SaveMap from "./SaveMap";
 import SchematicPreview from "./SchematicPreview";
@@ -20,6 +21,7 @@ const resourceLabels = {
   schematics: "投影",
   backups: "游戏备份",
   "crash-reports": "游戏日志",
+  options: "选项",
 };
 type ResourceCategory = keyof typeof resourceLabels;
 type ResourceFile = { name: string; relativePath: string; sizeBytes: number; disabled: boolean };
@@ -153,7 +155,7 @@ function compareResourceFiles(left: Resource, right: Resource) {
     || resourceKey(left).localeCompare(resourceKey(right));
 }
 
-async function readResources(instancePath: string, category: ResourceCategory): Promise<Resource[]> {
+async function readResources(instancePath: string, category: Exclude<ResourceCategory, "options">): Promise<Resource[]> {
   if (category === "saves") {
     const saves = await invoke<SaveSummary[]>("list_saves", { instancePath });
     return saves.map((save) => ({ ...save, kind: "save" }));
@@ -891,6 +893,8 @@ function App() {
   const [showDebugInfo, setShowDebugInfo] = useState(false);
   const [resources, setResources] = useState<Resource[] | null>();
   const [selection, setSelection] = useState<SelectedResource | null>(null);
+  const [optionCategory, setOptionCategory] = useState<GameOptionCategory | null>(null);
+  const [gameOptions, setGameOptions] = useState<GameOption[] | "missing" | "error">();
   const [isChoosing, setIsChoosing] = useState(false);
   const [error, setError] = useState("");
   const [listWidth, setListWidth] = useState(40);
@@ -921,7 +925,7 @@ function App() {
   }, [gameFolder]);
 
   useEffect(() => {
-    if (!instancePath) {
+    if (!instancePath || category === "options") {
       return;
     }
 
@@ -940,9 +944,29 @@ function App() {
     return () => { active = false; };
   }, [gameFolder, instancePath, category]);
 
+  useEffect(() => {
+    if (!instancePath || category !== "options") return;
+
+    let active = true;
+    invoke<GameOption[] | null>("read_game_options", { instancePath })
+      .then((options) => {
+        if (active) setGameOptions(options ?? "missing");
+      })
+      .catch((error) => {
+        if (active) {
+          console.error("Failed to read options.txt", error);
+          setGameOptions("error");
+        }
+      });
+
+    return () => { active = false; };
+  }, [gameFolder, instancePath, category]);
+
   function resetResources() {
     setResources(undefined);
     setSelection(null);
+    setGameOptions(undefined);
+    setOptionCategory(null);
   }
 
   async function chooseGameFolder() {
@@ -1108,7 +1132,7 @@ function App() {
         style={{ "--save-list-width": `${listWidth}%` } as CSSProperties}
         data-resizing={isResizing || undefined}
       >
-        <section className="saves" id="save-list-panel" aria-label="资源列表">
+        <section className="saves" id="save-list-panel" aria-label={category === "options" ? "选项分类" : "资源列表"}>
           <div className="select-picker instance-picker">
             <select
               className="workspace-select"
@@ -1146,6 +1170,16 @@ function App() {
             {error && <p role="alert">{error}</p>}
             {!instancePath ? (
               <p>请先选择游戏文件夹。</p>
+            ) : category === "options" ? (
+              <ul>
+                {gameOptionCategories.map(({ id, label }) => (
+                  <li key={id}>
+                    <button type="button" aria-pressed={optionCategory === id} onClick={() => setOptionCategory(id)}>
+                      {label}
+                    </button>
+                  </li>
+                ))}
+              </ul>
             ) : resources === undefined ? (
               <p role="status">正在读取{resourceLabel}…</p>
             ) : resources === null ? (
@@ -1188,7 +1222,7 @@ function App() {
         <div
           className="panel-divider"
           role="separator"
-          aria-label="调整资源列表宽度"
+          aria-label="调整左侧列表宽度"
           aria-orientation="vertical"
           aria-controls="save-list-panel"
           aria-valuemin={minListWidth}
@@ -1203,7 +1237,11 @@ function App() {
 
         <section className="save-details" aria-labelledby="save-details-heading">
           <div className="save-details-header">
-            <h2 id="save-details-heading">{resourceLabel}信息</h2>
+            <h2 id="save-details-heading">
+              {category === "options"
+                ? (gameOptionCategories.find(({ id }) => id === optionCategory)?.label ?? resourceLabel)
+                : `${resourceLabel}信息`}
+            </h2>
             {category === "saves" && (
               <button
                 type="button"
@@ -1215,8 +1253,10 @@ function App() {
               </button>
             )}
           </div>
-          <div className="panel-scroll" key={selection ? resourceKey(selection.item) : undefined} tabIndex={selection ? 0 : undefined}>
-            {selection ? (
+          <div className="panel-scroll" key={category === "options" ? `options:${optionCategory}` : selection && resourceKey(selection.item)} tabIndex={selection || optionCategory ? 0 : undefined}>
+            {category === "options" ? (
+              instancePath && <GameOptions options={gameOptions} category={optionCategory} />
+            ) : selection ? (
               <>
                 {category === "saves" && <p className="save-folder">{selection.item.name}</p>}
                 <ResourceInfo

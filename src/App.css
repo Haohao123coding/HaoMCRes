@@ -537,8 +537,13 @@ body {
   margin-block-start: 0;
 }
 
-.mod-field-columns .save-fields {
+.mod-field-columns .save-fields,
+.game-option-columns .save-fields {
   grid-template-columns: fit-content(45%) minmax(0, 1fr);
+}
+
+.game-option-columns dd {
+  white-space: pre-wrap;
 }
 
 .save-fields {

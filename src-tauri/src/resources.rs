@@ -11,6 +11,7 @@ const DISABLED_SUFFIX: &str = ".disabled";
 const BACKUP_DIRECTORY: &str = "backups";
 const CRASH_REPORT_DIRECTORY: &str = "crash-reports";
 const LATEST_LOG_PATH: &str = "logs/latest.log";
+const GAME_OPTIONS_PATH: &str = "options.txt";
 const LOG_PAGE_BYTES: usize = 128 * 1024;
 const SCHEMATIC_DIRECTORIES: &[&str] = &["schematics", "blueprints"];
 pub(crate) static SCHEMATIC_EDIT_LOCK: Mutex<()> = Mutex::new(());
@@ -43,6 +44,7 @@ pub fn list_version_instances(game_folder: &Path) -> io::Result<Vec<VersionInsta
         .iter()
         .any(|directory| folder.join(directory).is_dir())
             && !folder.join(LATEST_LOG_PATH).is_file()
+            && !folder.join(GAME_OPTIONS_PATH).is_file()
         {
             continue;
         }
@@ -52,6 +54,33 @@ pub fn list_version_instances(game_folder: &Path) -> io::Result<Vec<VersionInsta
     }
     instances.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     Ok(instances)
+}
+
+#[derive(Serialize)]
+pub struct GameOption {
+    key: String,
+    value: String,
+}
+
+pub fn read_game_options(instance_path: &Path) -> io::Result<Option<Vec<GameOption>>> {
+    let text = match fs::read_to_string(instance_path.join(GAME_OPTIONS_PATH)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+
+    let options = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&text)
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| !key.is_empty())
+        .map(|(key, value)| GameOption {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        })
+        .collect();
+    Ok(Some(options))
 }
 
 fn schematic_extension(name: &str) -> Option<&str> {
@@ -394,7 +423,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discovers_only_versions_with_supported_resource_directories() {
+    fn discovers_only_versions_with_supported_resources() {
         let game = tempfile::tempdir().unwrap();
         assert!(list_version_instances(game.path()).unwrap().is_empty());
 
@@ -403,6 +432,7 @@ mod tests {
             "backups-only/backups",
             "crash-reports-only/crash-reports",
             "mods-only/mods",
+            "options-only",
             "resourcepacks-only/resourcepacks",
             "schematics-only/schematics",
             "vanilla",
@@ -413,6 +443,11 @@ mod tests {
             fs::create_dir_all(game.path().join("versions").join(directory)).unwrap();
         }
         fs::write(game.path().join("versions/files-only/mods"), b"").unwrap();
+        fs::write(
+            game.path().join("versions/options-only/options.txt"),
+            b"fov:0.0",
+        )
+        .unwrap();
         fs::write(game.path().join("versions/vanilla/vanilla.json"), b"{}").unwrap();
 
         let instances = list_version_instances(game.path()).unwrap();
@@ -425,12 +460,40 @@ mod tests {
                 "backups-only",
                 "crash-reports-only",
                 "mods-only",
+                "options-only",
                 "resourcepacks-only",
                 "schematics-only",
                 "存档实例",
             ]
         );
-        assert_eq!(instances[5].folder, game.path().join("versions/存档实例"));
+        assert_eq!(instances[6].folder, game.path().join("versions/存档实例"));
+    }
+
+    #[test]
+    fn reads_options_from_only_the_selected_instance() {
+        let game = tempfile::tempdir().unwrap();
+        let version = game.path().join("versions/isolated");
+        fs::create_dir_all(&version).unwrap();
+        fs::write(game.path().join("options.txt"), "lang:en_us\n").unwrap();
+        assert!(read_game_options(&version).unwrap().is_none());
+
+        fs::write(
+            version.join("options.txt"),
+            "\u{feff}fov:0.25\r\ninvalid line\r\nsoundDevice:\r\nresourcePacks:[\"file:资源.zip\"]",
+        )
+        .unwrap();
+        let options = read_game_options(&version).unwrap().unwrap();
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| (option.key.as_str(), option.value.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("fov", "0.25"),
+                ("soundDevice", ""),
+                ("resourcePacks", "[\"file:资源.zip\"]"),
+            ]
+        );
     }
 
     #[test]
