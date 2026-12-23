@@ -1,6 +1,28 @@
-import { Fragment } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
+import SaveSelect from "./SaveSelect";
 
 export type GameOption = { key: string; value: string };
+const booleanChoices = [["true", "开"], ["false", "关"]] as const;
+const enumChoices: Readonly<Record<string, ReadonlyArray<readonly [string, string]>>> = {
+  textureFiltering: [["0", "无"], ["1", "RGSS"], ["2", "各向异性"]],
+  maxAnisotropyBit: [["1", "2×"], ["2", "4×"], ["3", "8×"]],
+  attackIndicator: [["0", "关"], ["1", "十字准星"], ["2", "快捷栏"]],
+  particles: [["0", "全部"], ["1", "少量"], ["2", "最少"]],
+  graphicsMode: [["0", "流畅"], ["1", "高品质"], ["2", "极佳！"]],
+  prioritizeChunkUpdates: [["0", "线程化"], ["1", "半阻塞"], ["2", "全阻塞"]],
+  fpsLimit: [["0", "最大帧率"], ["1", "平衡"], ["2", "省电"]],
+  mipmapLevels: [["0", "关"], ["1", "1 级"], ["2", "2 级"], ["3", "3 级"], ["4", "4 级"]],
+  ao: [["0", "关"], ["1", "最低"], ["2", "最高"]],
+  narrator: [["0", "关"], ["1", "复述所有"], ["2", "复述聊天消息"], ["3", "复述系统消息"]],
+  chatVisibility: [["0", "显示"], ["1", "仅命令"], ["2", "隐藏"]],
+  sharePresence: [["all", "全部"], ["limited", "有限"], ["none", "不分享"]],
+  mainHand: [["left", "左手"], ["right", "右手"]],
+  musicFrequency: [["DEFAULT", "默认"], ["FREQUENT", "频繁"], ["CONSTANT", "持续"]],
+  preferredGraphicsBackend: [["default", "默认"], ["opengl", "OpenGL"], ["vulkan", "Vulkan"]],
+  graphicsPreset: [["fast", "流畅"], ["fancy", "高品质"], ["fabulous", "极佳！"], ["custom", "自定义"]],
+  inactivityFpsLimit: [["afk", "无操作时"], ["minimized", "窗口最小化时"]],
+  renderClouds: [["false", "关"], ["fast", "流畅"], ["true", "高品质"]],
+};
 
 export const gameOptionCategories = [
   { id: "fov", label: "视场角" },
@@ -87,6 +109,7 @@ const labels: Record<GameOptionCategory, Readonly<Record<string, string>>> = {
     cutoutLeaves: "树叶镂空",
     chunkSectionFadeInTime: "区块淡入时间",
     chunkUpdatePriority: "区块更新优先级",
+    prioritizeChunkUpdates: "区块更新优先级",
     prioritiseChunkUpdates: "区块更新优先级",
     preferredGraphicsBackend: "首选图形后端",
     useVbo: "顶点缓冲器",
@@ -117,31 +140,6 @@ const labels: Record<GameOptionCategory, Readonly<Record<string, string>>> = {
     toggleUse: "使用模式",
     operatorItemsTab: "管理员用品标签页",
     allowClosingGameWithHotkey: "允许使用快捷键关闭游戏",
-    "key_key.forward": "前进",
-    "key_key.left": "向左移动",
-    "key_key.back": "后退",
-    "key_key.right": "向右移动",
-    "key_key.jump": "跳跃",
-    "key_key.sneak": "潜行",
-    "key_key.sprint": "疾跑",
-    "key_key.inventory": "打开物品栏",
-    "key_key.swapOffhand": "交换主手与副手物品",
-    "key_key.drop": "丢弃物品",
-    "key_key.use": "使用物品／放置方块",
-    "key_key.attack": "攻击／摧毁",
-    "key_key.pickItem": "选取方块",
-    "key_key.chat": "打开聊天栏",
-    "key_key.command": "打开命令栏",
-    "key_key.playerlist": "列出玩家",
-    "key_key.socialInteractions": "社交屏幕",
-    "key_key.screenshot": "截图",
-    "key_key.togglePerspective": "切换视角",
-    "key_key.smoothCamera": "平滑视角",
-    "key_key.fullscreen": "切换全屏",
-    "key_key.spectatorOutlines": "突出旁观玩家",
-    "key_key.advancements": "打开进度",
-    "key_key.saveToolbarActivator": "保存快捷栏",
-    "key_key.loadToolbarActivator": "加载快捷栏",
   },
   language: {
     lang: "游戏语言",
@@ -208,11 +206,11 @@ function optionLabel(category: GameOptionCategory, key: string) {
   const categoryLabels = labels[category];
   if (Object.prototype.hasOwnProperty.call(categoryLabels, key)) return categoryLabels[key];
 
-  if (category === "controls" && key.startsWith("key_")) {
-    const hotbarSlot = /^key_key\.hotbar\.([1-9])$/.exec(key);
-    return hotbarSlot ? `快捷栏第 ${hotbarSlot[1]} 格` : key;
-  }
   if (category === "sound" && key.startsWith("soundCategory_")) return key;
+}
+
+function isVolumeOption(key: string) {
+  return key.startsWith("soundCategory_") || key === "music" || key === "sound";
 }
 
 function displayValue({ key, value }: GameOption) {
@@ -223,16 +221,77 @@ function displayValue({ key, value }: GameOption) {
   if (value.trim() && Number.isFinite(number)) {
     // Java stores FOV as an offset from 70°, scaled by 1/40.
     if (key === "fov") return `${Math.round(70 + 40 * number)}°`;
-    if (key.startsWith("soundCategory_") || key === "music" || key === "sound") {
+    if (isVolumeOption(key)) {
       return `${Math.round(100 * number)}%`;
     }
   }
   return value;
 }
 
-export default function GameOptions({ category, options }: {
+function OptionSlider({ option, label, number, saving, onChange }: {
+  option: GameOption;
+  label: string;
+  number: number;
+  saving: boolean;
+  onChange: (key: string, expected: string, value: string) => Promise<void>;
+}) {
+  const { key, value } = option;
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [preview, setPreview] = useState<number | null>(null);
+  const isFov = key === "fov";
+  const savedPosition = Math.round(isFov ? 70 + 40 * number : 100 * number);
+  const position = preview ?? savedPosition;
+  const fovLabels: Partial<Record<number, string>> = { 70: "中", 110: "广角" };
+  const display = isFov ? (fovLabels[position] ?? `${position}°`) : `${position}%`;
+
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+
+    // The native change event commits a range input after dragging or using the keyboard.
+    function commit(event: Event) {
+      const next = (event.currentTarget as HTMLInputElement).valueAsNumber;
+      if (saving || next === savedPosition) {
+        setPreview(null);
+        return;
+      }
+      const raw = isFov ? (next - 70) / 40 : next / 100;
+      void onChange(key, value, String(raw)).finally(() => setPreview(null));
+    }
+
+    input.addEventListener("change", commit);
+    return () => input.removeEventListener("change", commit);
+  }, [isFov, key, onChange, savedPosition, saving, value]);
+
+  return (
+    <>
+      <dt title={key}>{label}</dt>
+      <dd className="game-option-slider">
+        <input
+          ref={inputRef}
+          type="range"
+          min={isFov ? 30 : 0}
+          max={isFov ? 110 : 100}
+          step={1}
+          value={position}
+          aria-label={label}
+          aria-valuetext={display}
+          aria-disabled={saving}
+          onPointerDown={(event) => { if (saving) event.preventDefault(); }}
+          onKeyDown={(event) => { if (saving && event.key !== "Tab") event.preventDefault(); }}
+          onChange={(event) => setPreview(event.currentTarget.valueAsNumber)}
+        />
+        <span aria-hidden="true">{display}</span>
+      </dd>
+    </>
+  );
+}
+
+export default function GameOptions({ category, options, saving, onChange }: {
   category: GameOptionCategory | null;
   options: GameOption[] | "missing" | "error" | undefined;
+  saving: boolean;
+  onChange: (key: string, expected: string, value: string) => Promise<void>;
 }) {
   if (options === undefined) return <p role="status">正在读取 options.txt…</p>;
   if (options === "missing") return <p>当前实例没有 options.txt。</p>;
@@ -241,12 +300,40 @@ export default function GameOptions({ category, options }: {
 
   const settings = options.flatMap((option, index) => {
     const label = optionLabel(category, option.key);
-    return label ? (
+    if (!label) return [];
+    const number = option.value.trim() === "" ? NaN : Number(option.value);
+    const isFov = option.key === "fov";
+    if ((isFov || isVolumeOption(option.key)) && number >= (isFov ? -1 : 0) && number <= 1) {
+      return <OptionSlider key={index} option={option} label={label} number={number} saving={saving} onChange={onChange} />;
+    }
+    const isBoolean = option.value === "true" || option.value === "false";
+    const choices = !(option.key === "ao" && isBoolean) && Object.prototype.hasOwnProperty.call(enumChoices, option.key)
+      ? enumChoices[option.key] : undefined;
+    const quoted = option.value.startsWith('"') && option.value.endsWith('"');
+    const rawChoices = choices?.map(([value, text]) => [quoted ? JSON.stringify(value) : value, text] as const);
+    const displayChoice = rawChoices?.find(([value]) => value === option.value);
+    // Applying a graphics preset in game also changes the individual video settings.
+    const editableChoices = choices
+      ? (option.key !== "graphicsPreset" && displayChoice ? rawChoices : undefined)
+      : (isBoolean ? booleanChoices : undefined);
+    if (editableChoices) {
+      return (
+        <SaveSelect
+          key={index}
+          label={label}
+          value={option.value}
+          options={editableChoices}
+          disabled={saving}
+          onChange={(value) => onChange(option.key, option.value, value)}
+        />
+      );
+    }
+    return (
       <Fragment key={index}>
         <dt title={option.key}>{label}</dt>
-        <dd title={option.value}>{displayValue(option)}</dd>
+        <dd title={option.value}>{displayChoice?.[1] ?? displayValue(option)}</dd>
       </Fragment>
-    ) : [];
+    );
   });
   if (settings.length === 0) return <p>当前实例的 options.txt 中没有此分类的设置。</p>;
 

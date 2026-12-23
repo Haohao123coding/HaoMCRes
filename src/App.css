@@ -546,6 +546,30 @@ body {
   white-space: pre-wrap;
 }
 
+.game-option-slider {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  max-inline-size: 24rem;
+}
+
+.game-option-slider input {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  accent-color: Highlight;
+}
+
+.game-option-slider input[aria-disabled="true"] {
+  opacity: 0.55;
+}
+
+.game-option-slider span {
+  min-width: 4ch;
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
 .save-fields {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);

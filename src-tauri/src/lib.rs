@@ -45,6 +45,26 @@ async fn read_game_options(
 }
 
 #[tauri::command]
+async fn set_game_option(
+    instance_path: String,
+    key: String,
+    expected: String,
+    value: String,
+) -> Result<Vec<resources::GameOption>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        resources::set_game_option(
+            std::path::Path::new(&instance_path),
+            &key,
+            &expected,
+            &value,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn list_resource_files(
     instance_path: String,
     kind: resources::ResourceKind,
@@ -304,6 +324,7 @@ pub fn run() {
             list_version_instances,
             list_saves,
             read_game_options,
+            set_game_option,
             list_resource_files,
             read_game_log_page,
             list_resource_packs,

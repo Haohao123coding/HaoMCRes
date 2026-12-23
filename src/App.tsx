@@ -7,6 +7,7 @@ import GameLogPreview from "./GameLogPreview";
 import GameOptions, { gameOptionCategories, type GameOption, type GameOptionCategory } from "./GameOptions";
 import ModIcon from "./ModIcon";
 import SaveMap from "./SaveMap";
+import SaveSelect from "./SaveSelect";
 import SchematicPreview from "./SchematicPreview";
 
 type VersionInstance = {
@@ -187,37 +188,6 @@ function formatTimestamp(timestamp: number | null) {
 
 function clampListWidth(width: number) {
   return Math.min(maxListWidth, Math.max(minListWidth, width));
-}
-
-function SaveSelect({ label, value, options, unknownLabel = value, disabled, onChange }: {
-  label: string;
-  value: string;
-  options: readonly (readonly [string, string])[];
-  unknownLabel?: string;
-  disabled: boolean;
-  onChange: (value: string) => void;
-}) {
-  return (
-    <>
-      <dt>{label}</dt>
-      <dd>
-        <div className="select-picker save-setting-picker">
-          <select
-            className="save-setting"
-            aria-label={label}
-            value={value}
-            disabled={disabled}
-            onChange={(event) => onChange(event.target.value)}
-          >
-            {!options.some(([option]) => option === value) && (
-              <option value={value} disabled>{unknownLabel}</option>
-            )}
-            {options.map(([option, text]) => <option key={option} value={option}>{text}</option>)}
-          </select>
-        </div>
-      </dd>
-    </>
-  );
 }
 
 function SaveInfo({ details, folder, instancePath, onEdit, showDebugInfo }: {
@@ -895,6 +865,8 @@ function App() {
   const [selection, setSelection] = useState<SelectedResource | null>(null);
   const [optionCategory, setOptionCategory] = useState<GameOptionCategory | null>(null);
   const [gameOptions, setGameOptions] = useState<GameOption[] | "missing" | "error">();
+  const [savingGameOption, setSavingGameOption] = useState(false);
+  const [gameOptionError, setGameOptionError] = useState<{ options: GameOption[]; message: string }>();
   const [isChoosing, setIsChoosing] = useState(false);
   const [error, setError] = useState("");
   const [listWidth, setListWidth] = useState(40);
@@ -967,6 +939,21 @@ function App() {
     setSelection(null);
     setGameOptions(undefined);
     setOptionCategory(null);
+    setGameOptionError(undefined);
+  }
+
+  async function editGameOption(key: string, expected: string, value: string) {
+    if (!instancePath || !Array.isArray(gameOptions) || savingGameOption) return;
+    setSavingGameOption(true);
+    setGameOptionError(undefined);
+    try {
+      const updated = await invoke<GameOption[]>("set_game_option", { instancePath, key, expected, value });
+      setGameOptions((current) => current === gameOptions ? updated : current);
+    } catch (error) {
+      setGameOptionError({ options: gameOptions, message: String(error) });
+    } finally {
+      setSavingGameOption(false);
+    }
   }
 
   async function chooseGameFolder() {
@@ -1255,7 +1242,14 @@ function App() {
           </div>
           <div className="panel-scroll" key={category === "options" ? `options:${optionCategory}` : selection && resourceKey(selection.item)} tabIndex={selection || optionCategory ? 0 : undefined}>
             {category === "options" ? (
-              instancePath && <GameOptions options={gameOptions} category={optionCategory} />
+              instancePath && (
+                <>
+                  {gameOptionError && gameOptionError.options === gameOptions && (
+                    <p role="alert">无法保存选项。{gameOptionError.message}</p>
+                  )}
+                  <GameOptions options={gameOptions} category={optionCategory} saving={savingGameOption} onChange={editGameOption} />
+                </>
+              )
             ) : selection ? (
               <>
                 {category === "saves" && <p className="save-folder">{selection.item.name}</p>}

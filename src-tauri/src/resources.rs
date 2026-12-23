@@ -2,7 +2,7 @@ use crate::packs::RESOURCE_PACK_DIRECTORY;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::Mutex,
 };
@@ -12,6 +12,7 @@ const BACKUP_DIRECTORY: &str = "backups";
 const CRASH_REPORT_DIRECTORY: &str = "crash-reports";
 const LATEST_LOG_PATH: &str = "logs/latest.log";
 const GAME_OPTIONS_PATH: &str = "options.txt";
+static GAME_OPTIONS_EDIT_LOCK: Mutex<()> = Mutex::new(());
 const LOG_PAGE_BYTES: usize = 128 * 1024;
 const SCHEMATIC_DIRECTORIES: &[&str] = &["schematics", "blueprints"];
 pub(crate) static SCHEMATIC_EDIT_LOCK: Mutex<()> = Mutex::new(());
@@ -69,9 +70,12 @@ pub fn read_game_options(instance_path: &Path) -> io::Result<Option<Vec<GameOpti
         Err(error) => return Err(error),
     };
 
-    let options = text
-        .strip_prefix('\u{feff}')
-        .unwrap_or(&text)
+    Ok(Some(parse_game_options(&text)))
+}
+
+fn parse_game_options(text: &str) -> Vec<GameOption> {
+    text.strip_prefix('\u{feff}')
+        .unwrap_or(text)
         .lines()
         .filter_map(|line| line.split_once(':'))
         .filter(|(key, _)| !key.is_empty())
@@ -79,8 +83,127 @@ pub fn read_game_options(instance_path: &Path) -> io::Result<Option<Vec<GameOpti
             key: key.to_owned(),
             value: value.to_owned(),
         })
-        .collect();
-    Ok(Some(options))
+        .collect()
+}
+
+fn valid_game_option_change(key: &str, expected: &str, value: &str) -> bool {
+    let minimum = match key {
+        "fov" => Some(-1.0),
+        "music" | "sound" => Some(0.0),
+        key if key.starts_with("soundCategory_") => Some(0.0),
+        _ => None,
+    };
+    if let Some(minimum) = minimum {
+        return [expected, value].into_iter().all(|raw| {
+            raw.parse::<f64>()
+                .is_ok_and(|number| (minimum..=1.0).contains(&number))
+        });
+    }
+
+    let enum_values: Option<&[&str]> = match key {
+        "textureFiltering"
+        | "attackIndicator"
+        | "particles"
+        | "graphicsMode"
+        | "prioritizeChunkUpdates"
+        | "fpsLimit" => Some(&["0", "1", "2"]),
+        "maxAnisotropyBit" => Some(&["1", "2", "3"]),
+        "mipmapLevels" => Some(&["0", "1", "2", "3", "4"]),
+        "ao" if !matches!(expected, "true" | "false") => Some(&["0", "1", "2"]),
+        "narrator" => Some(&["0", "1", "2", "3"]),
+        "chatVisibility" => Some(&["0", "1", "2"]),
+        "sharePresence" => Some(&["all", "limited", "none"]),
+        "mainHand" => Some(&["left", "right"]),
+        "musicFrequency" => Some(&["DEFAULT", "FREQUENT", "CONSTANT"]),
+        "preferredGraphicsBackend" => Some(&["default", "opengl", "vulkan"]),
+        "inactivityFpsLimit" => Some(&["afk", "minimized"]),
+        "renderClouds" => Some(&["false", "fast", "true"]),
+        "graphicsPreset" => Some(&[]),
+        _ => None,
+    };
+    let valid_values = enum_values.unwrap_or(&["true", "false"]);
+    let (old_choice, new_choice) = if enum_values.is_some()
+        && let Some(choice) = expected
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+    {
+        (
+            Some(choice),
+            value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"')),
+        )
+    } else {
+        (Some(expected), Some(value))
+    };
+    old_choice.is_some_and(|choice| valid_values.contains(&choice))
+        && new_choice.is_some_and(|choice| valid_values.contains(&choice))
+}
+
+pub fn set_game_option(
+    instance_path: &Path,
+    key: &str,
+    expected: &str,
+    value: &str,
+) -> io::Result<Vec<GameOption>> {
+    if !valid_game_option_change(key, expected, value) {
+        return Err(io::Error::other("选项值无效。"));
+    }
+    let _lock = GAME_OPTIONS_EDIT_LOCK
+        .lock()
+        .map_err(|_| io::Error::other("无法锁定选项文件。"))?;
+    let path = instance_path.join(GAME_OPTIONS_PATH);
+    let metadata = fs::symlink_metadata(&path)?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("options.txt 必须是普通文件。"));
+    }
+    let original = fs::read_to_string(&path)?;
+    let conflict = || io::Error::other("选项已变化，请重新进入「选项」后再试。");
+    let mut replacement = None;
+    let mut offset = 0;
+    for line in original.split_inclusive('\n') {
+        let content = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(line);
+        let entry = if offset == 0 {
+            content.strip_prefix('\u{feff}').unwrap_or(content)
+        } else {
+            content
+        };
+        if let Some((entry_key, current)) = entry.split_once(':')
+            && entry_key == key
+        {
+            if replacement.is_some() {
+                return Err(io::Error::other(
+                    "文件中存在同名选项，无法确定要修改哪一项。",
+                ));
+            }
+            if current != expected {
+                return Err(conflict());
+            }
+            let end = offset + content.len();
+            replacement = Some(end - current.len()..end);
+        }
+        offset += line.len();
+    }
+    let mut updated = original.clone();
+    updated.replace_range(replacement.ok_or_else(conflict)?, value);
+    if updated == original {
+        return Ok(parse_game_options(&updated));
+    }
+
+    let mut temporary = tempfile::NamedTempFile::new_in(instance_path)?;
+    temporary.write_all(updated.as_bytes())?;
+    temporary
+        .as_file()
+        .set_permissions(metadata.permissions())?;
+    temporary.as_file().sync_all()?;
+    if fs::read_to_string(&path)? != original {
+        return Err(conflict());
+    }
+    temporary.persist(&path).map_err(|error| error.error)?;
+    Ok(parse_game_options(&updated))
 }
 
 fn schematic_extension(name: &str) -> Option<&str> {
@@ -493,6 +616,83 @@ mod tests {
                 ("soundDevice", ""),
                 ("resourcePacks", "[\"file:资源.zip\"]"),
             ]
+        );
+    }
+
+    #[test]
+    fn edits_one_boolean_option_and_preserves_other_bytes() {
+        let instance = tempfile::tempdir().unwrap();
+        let path = instance.path().join(GAME_OPTIONS_PATH);
+        let original = "\u{feff}autoJump:false\r\nkey_key.forward:key.keyboard.w\nlang:zh_cn";
+        fs::write(&path, original).unwrap();
+
+        let options = set_game_option(instance.path(), "autoJump", "false", "true").unwrap();
+        assert_eq!(options[0].value, "true");
+        let updated = original.replace("autoJump:false", "autoJump:true");
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+
+        assert!(set_game_option(instance.path(), "autoJump", "false", "true").is_err());
+        assert!(set_game_option(instance.path(), "lang", "false", "true").is_err());
+        assert!(set_game_option(instance.path(), "missing", "false", "true").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+
+        let duplicate = format!("{updated}\nautoJump:true");
+        fs::write(&path, &duplicate).unwrap();
+        assert!(set_game_option(instance.path(), "autoJump", "true", "false").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), duplicate);
+    }
+
+    #[test]
+    fn edits_quoted_option_without_changing_its_encoding() {
+        let instance = tempfile::tempdir().unwrap();
+        let path = instance.path().join(GAME_OPTIONS_PATH);
+        let original = "renderClouds:\"true\"\r\nmainHand:\"right\"";
+        fs::write(&path, original).unwrap();
+        assert!(set_game_option(instance.path(), "renderClouds", "\"true\"", "fast").is_err());
+        let options =
+            set_game_option(instance.path(), "renderClouds", "\"true\"", "\"fast\"").unwrap();
+        assert_eq!(options[0].value, "\"fast\"");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original.replace("true", "fast")
+        );
+    }
+
+    #[test]
+    fn edits_numeric_video_choices_and_preserves_smooth_lighting_format() {
+        let instance = tempfile::tempdir().unwrap();
+        let path = instance.path().join(GAME_OPTIONS_PATH);
+        fs::write(&path, "textureFiltering:0\r\nmaxAnisotropyBit:2\r\nao:1").unwrap();
+        assert!(set_game_option(instance.path(), "textureFiltering", "0", "3").is_err());
+        set_game_option(instance.path(), "textureFiltering", "0", "2").unwrap();
+        set_game_option(instance.path(), "maxAnisotropyBit", "2", "3").unwrap();
+        assert!(set_game_option(instance.path(), "ao", "1", "true").is_err());
+        set_game_option(instance.path(), "ao", "1", "2").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "textureFiltering:2\r\nmaxAnisotropyBit:3\r\nao:2"
+        );
+
+        fs::write(&path, "ao:true").unwrap();
+        assert!(set_game_option(instance.path(), "ao", "true", "2").is_err());
+        set_game_option(instance.path(), "ao", "true", "false").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "ao:false");
+    }
+
+    #[test]
+    fn saves_field_of_view_and_volume_within_their_numeric_ranges() {
+        let instance = tempfile::tempdir().unwrap();
+        let path = instance.path().join(GAME_OPTIONS_PATH);
+        fs::write(&path, "fov:0.0\r\nsoundCategory_master:1.0\r\nmusic:0.5").unwrap();
+        set_game_option(instance.path(), "fov", "0.0", "-1").unwrap();
+        set_game_option(instance.path(), "soundCategory_master", "1.0", "0.73").unwrap();
+        set_game_option(instance.path(), "music", "0.5", "0").unwrap();
+        assert!(set_game_option(instance.path(), "fov", "-1", "1.1").is_err());
+        assert!(set_game_option(instance.path(), "soundCategory_master", "0.73", "-0.1").is_err());
+        assert!(set_game_option(instance.path(), "music", "0", "NaN").is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "fov:-1\r\nsoundCategory_master:0.73\r\nmusic:0"
         );
     }
 
