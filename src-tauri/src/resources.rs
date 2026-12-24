@@ -86,20 +86,80 @@ fn parse_game_options(text: &str) -> Vec<GameOption> {
         .collect()
 }
 
+fn valid_fullscreen_resolution(value: &str) -> bool {
+    if value.is_empty() {
+        return true;
+    }
+    let Some((width, rest)) = value.split_once('x') else {
+        return false;
+    };
+    let Some((height, rest)) = rest.split_once('@') else {
+        return false;
+    };
+    let Some((refresh_rate, bits)) = rest.split_once(':') else {
+        return false;
+    };
+    [width, height, refresh_rate, bits].into_iter().all(|part| {
+        !part.is_empty()
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+            && part.parse::<i32>().is_ok_and(|number| number > 0)
+    })
+}
+
 fn valid_game_option_change(key: &str, expected: &str, value: &str) -> bool {
-    let minimum = match key {
-        "fov" => Some(-1.0),
-        "music" | "sound" => Some(0.0),
-        key if key.starts_with("soundCategory_") => Some(0.0),
+    let decimal_range = match key {
+        "fov" => Some(-1.0..=1.0),
+        "music"
+        | "sound"
+        | "gamma"
+        | "mouseSensitivity"
+        | "screenEffectScale"
+        | "fovEffectScale"
+        | "darknessEffectScale"
+        | "damageTiltStrength"
+        | "glintSpeed"
+        | "glintStrength"
+        | "chatOpacity"
+        | "textBackgroundOpacity"
+        | "chatScale"
+        | "chatWidth"
+        | "chatHeightFocused"
+        | "chatHeightUnfocused"
+        | "chatLineSpacing"
+        | "panoramaScrollSpeed" => Some(0.0..=1.0),
+        "chatDelay" => Some(0.0..=6.0),
+        "notificationDisplayTime" => Some(0.0..=10.0),
+        "entityDistanceScaling" => Some(0.5..=5.0),
+        "chunkSectionFadeInTime" => Some(0.0..=2.0),
+        "mouseWheelSensitivity" => Some(0.01..=10.0),
+        key if key.starts_with("soundCategory_") => Some(0.0..=1.0),
         _ => None,
     };
-    if let Some(minimum) = minimum {
-        return [expected, value].into_iter().all(|raw| {
-            raw.parse::<f64>()
-                .is_ok_and(|number| (minimum..=1.0).contains(&number))
-        });
+    if let Some(range) = decimal_range {
+        return [expected, value]
+            .into_iter()
+            .all(|raw| raw.parse::<f64>().is_ok_and(|n| range.contains(&n)));
     }
-
+    let integer_range = match key {
+        "renderDistance" => Some(2..=32),
+        "simulationDistance" => Some(5..=32),
+        "cloudRange" => Some(2..=128),
+        "maxFps" => Some(10..=260),
+        "weatherRadius" => Some(3..=10),
+        "biomeBlendRadius" => Some(0..=7),
+        "menuBackgroundBlurriness" | "sprintWindow" => Some(0..=10),
+        "debugGuiScale" => Some(-1..=i32::MAX),
+        "guiScale" | "overrideWidth" | "overrideHeight" => Some(0..=i32::MAX),
+        _ => None,
+    };
+    if let Some(range) = integer_range {
+        return value
+            .parse::<i32>()
+            .is_ok_and(|n| range.contains(&n) && n.to_string() == value);
+    }
+    if key == "fullscreenResolution" {
+        return valid_fullscreen_resolution(value);
+    }
     let enum_values: Option<&[&str]> = match key {
         "textureFiltering"
         | "attackIndicator"
@@ -110,7 +170,7 @@ fn valid_game_option_change(key: &str, expected: &str, value: &str) -> bool {
         "maxAnisotropyBit" => Some(&["1", "2", "3"]),
         "mipmapLevels" => Some(&["0", "1", "2", "3", "4"]),
         "ao" if !matches!(expected, "true" | "false") => Some(&["0", "1", "2"]),
-        "narrator" => Some(&["0", "1", "2", "3"]),
+        "narrator" | "viewDistance" => Some(&["0", "1", "2", "3"]),
         "chatVisibility" => Some(&["0", "1", "2"]),
         "sharePresence" => Some(&["all", "limited", "none"]),
         "mainHand" => Some(&["left", "right"]),
@@ -118,7 +178,7 @@ fn valid_game_option_change(key: &str, expected: &str, value: &str) -> bool {
         "preferredGraphicsBackend" => Some(&["default", "opengl", "vulkan"]),
         "inactivityFpsLimit" => Some(&["afk", "minimized"]),
         "renderClouds" => Some(&["false", "fast", "true"]),
-        "graphicsPreset" => Some(&[]),
+        "graphicsPreset" => Some(&["fast", "fancy", "fabulous", "custom"]),
         _ => None,
     };
     let valid_values = enum_values.unwrap_or(&["true", "false"]);
@@ -140,6 +200,35 @@ fn valid_game_option_change(key: &str, expected: &str, value: &str) -> bool {
         && new_choice.is_some_and(|choice| valid_values.contains(&choice))
 }
 
+// The Java Edition Wiki's Quality & Performance defaults, in fast/fancy/fabulous order.
+const GRAPHICS_PRESET_SETTINGS: &[(&str, [&str; 3])] = &[
+    ("biomeBlendRadius", ["1", "2", "2"]),
+    ("renderDistance", ["8", "16", "32"]),
+    ("prioritizeChunkUpdates", ["0", "1", "1"]),
+    ("simulationDistance", ["6", "12", "12"]),
+    ("ao", ["false", "true", "true"]),
+    ("renderClouds", ["fast", "true", "true"]),
+    ("particles", ["1", "0", "0"]),
+    ("mipmapLevels", ["2", "4", "4"]),
+    ("entityShadows", ["false", "true", "true"]),
+    ("entityDistanceScaling", ["0.75", "1.0", "1.25"]),
+    ("menuBackgroundBlurriness", ["2", "5", "5"]),
+    ("cloudRange", ["32", "64", "128"]),
+    ("cutoutLeaves", ["false", "true", "true"]),
+    ("improvedTransparency", ["false", "false", "true"]),
+    ("textureFiltering", ["0", "1", "2"]),
+    ("maxAnisotropyBit", ["1", "1", "2"]),
+    ("weatherRadius", ["5", "10", "10"]),
+];
+
+fn with_existing_quotes(current: &str, value: &str) -> String {
+    if current.starts_with('"') && current.ends_with('"') {
+        format!("\"{value}\"")
+    } else {
+        value.to_owned()
+    }
+}
+
 pub fn set_game_option(
     instance_path: &Path,
     key: &str,
@@ -159,22 +248,39 @@ pub fn set_game_option(
     }
     let original = fs::read_to_string(&path)?;
     let conflict = || io::Error::other("选项已变化，请重新进入「选项」后再试。");
-    let mut replacement = None;
+    let preset_index = match (key, value.trim_matches('"')) {
+        ("graphicsPreset", "fast") => Some(0),
+        ("graphicsPreset", "fancy") => Some(1),
+        ("graphicsPreset", "fabulous") => Some(2),
+        _ => None,
+    };
+    let mark_custom = expected != value
+        && GRAPHICS_PRESET_SETTINGS
+            .iter()
+            .any(|(field, _)| *field == key);
+    let mut found = false;
+    let mut replacements = Vec::new();
+    let mut seen_preset_fields = std::collections::HashSet::new();
     let mut offset = 0;
     for line in original.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
         let content = line
             .strip_suffix("\r\n")
             .or_else(|| line.strip_suffix('\n'))
             .unwrap_or(line);
-        let entry = if offset == 0 {
+        let entry = if start == 0 {
             content.strip_prefix('\u{feff}').unwrap_or(content)
         } else {
             content
         };
-        if let Some((entry_key, current)) = entry.split_once(':')
-            && entry_key == key
-        {
-            if replacement.is_some() {
+        let Some((entry_key, current)) = entry.split_once(':') else {
+            continue;
+        };
+        let end = start + content.len();
+        let value_range = end - current.len()..end;
+        if entry_key == key {
+            if found {
                 return Err(io::Error::other(
                     "文件中存在同名选项，无法确定要修改哪一项。",
                 ));
@@ -182,13 +288,62 @@ pub fn set_game_option(
             if current != expected {
                 return Err(conflict());
             }
-            let end = offset + content.len();
-            replacement = Some(end - current.len()..end);
+            found = true;
+            if key == "fullscreenResolution" && value.is_empty() {
+                let bom_length = content.len() - entry.len();
+                replacements.push((start + bom_length..offset, String::new()));
+            } else {
+                replacements.push((value_range, value.to_owned()));
+            }
+        } else if let Some(index) = preset_index
+            && let Some((_, defaults)) = GRAPHICS_PRESET_SETTINGS
+                .iter()
+                .find(|(field, _)| *field == entry_key)
+        {
+            let replacement = with_existing_quotes(current, defaults[index]);
+            if !seen_preset_fields.insert(entry_key)
+                || !valid_game_option_change(entry_key, current, &replacement)
+            {
+                return Err(io::Error::other(format!(
+                    "无法应用画质预设，选项 {entry_key} 重复或格式不受支持。"
+                )));
+            }
+            replacements.push((value_range, replacement));
+        } else if entry_key == "graphicsPreset" && mark_custom {
+            let replacement = with_existing_quotes(current, "custom");
+            if !seen_preset_fields.insert(entry_key) {
+                return Err(io::Error::other("文件中存在同名画质预设。"));
+            }
+            if valid_game_option_change(entry_key, current, &replacement) {
+                replacements.push((value_range, replacement));
+            }
         }
-        offset += line.len();
     }
     let mut updated = original.clone();
-    updated.replace_range(replacement.ok_or_else(conflict)?, value);
+    if !found {
+        if key != "fullscreenResolution" || !expected.is_empty() {
+            return Err(conflict());
+        }
+        if !value.is_empty() {
+            let newline = if original.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            if !original.trim_start_matches('\u{feff}').is_empty() && !original.ends_with('\n') {
+                updated.push_str(newline);
+            }
+            updated.push_str(key);
+            updated.push(':');
+            updated.push_str(value);
+            if original.ends_with('\n') {
+                updated.push_str(newline);
+            }
+        }
+    }
+    for (range, replacement) in replacements.into_iter().rev() {
+        updated.replace_range(range, &replacement);
+    }
     if updated == original {
         return Ok(parse_game_options(&updated));
     }
@@ -694,6 +849,108 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "fov:-1\r\nsoundCategory_master:0.73\r\nmusic:0"
         );
+    }
+
+    #[test]
+    fn edits_video_and_control_values_with_their_own_ranges() {
+        let instance = tempfile::tempdir().unwrap();
+        let path = instance.path().join(GAME_OPTIONS_PATH);
+        fs::write(&path, "renderDistance:12\r\nsimulationDistance:8\r\ngamma:0.5\r\nmouseSensitivity:0.5\r\nmouseWheelSensitivity:1.0\r\nsprintWindow:7\r\ntoggleSprint:false\r\nkey_key.forward:key.keyboard.w").unwrap();
+        for (key, old, new) in [
+            ("renderDistance", "12", "24"),
+            ("simulationDistance", "8", "5"),
+            ("gamma", "0.5", "0.75"),
+            ("mouseSensitivity", "0.5", "0.625"),
+            ("mouseWheelSensitivity", "1.0", "0.01"),
+            ("sprintWindow", "7", "0"),
+            ("toggleSprint", "false", "true"),
+        ] {
+            set_game_option(instance.path(), key, old, new).unwrap();
+        }
+        assert!(set_game_option(instance.path(), "simulationDistance", "5", "4").is_err());
+        assert!(set_game_option(instance.path(), "sprintWindow", "0", "1.5").is_err());
+        assert!(set_game_option(instance.path(), "mouseSensitivity", "0.625", "1.1").is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "renderDistance:24\r\nsimulationDistance:5\r\ngamma:0.75\r\nmouseSensitivity:0.625\r\nmouseWheelSensitivity:0.01\r\nsprintWindow:0\r\ntoggleSprint:true\r\nkey_key.forward:key.keyboard.w"
+        );
+    }
+
+    #[test]
+    fn saves_chat_and_accessibility_values_with_their_own_ranges() {
+        let instance = tempfile::tempdir().unwrap();
+        let path = instance.path().join(GAME_OPTIONS_PATH);
+        let original = "chatWidth:1.0\r\nchatDelay:0.0\r\nnotificationDisplayTime:1.0\r\npanoramaScrollSpeed:1.0\r\nbackgroundForChatOnly:true";
+        fs::write(&path, original).unwrap();
+
+        for (key, expected, value) in [
+            ("chatWidth", "1.0", "0.8"),
+            ("chatDelay", "0.0", "6"),
+            ("notificationDisplayTime", "1.0", "10"),
+            ("panoramaScrollSpeed", "1.0", "0.35"),
+            ("backgroundForChatOnly", "true", "false"),
+        ] {
+            set_game_option(instance.path(), key, expected, value).unwrap();
+        }
+        assert!(set_game_option(instance.path(), "chatWidth", "0.8", "1.01").is_err());
+        assert!(set_game_option(instance.path(), "chatDelay", "6", "6.1").is_err());
+        assert!(set_game_option(instance.path(), "notificationDisplayTime", "10", "10.1").is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "chatWidth:0.8\r\nchatDelay:6\r\nnotificationDisplayTime:10\r\npanoramaScrollSpeed:0.35\r\nbackgroundForChatOnly:false"
+        );
+    }
+
+    #[test]
+    fn fullscreen_resolution_can_be_set_and_cleared_on_a_file_with_crlf() {
+        let instance = tempfile::tempdir().unwrap();
+        let path = instance.path().join(GAME_OPTIONS_PATH);
+        let original = "\u{feff}fullscreen:true\r\nlang:zh_cn\r\n";
+        fs::write(&path, original).unwrap();
+        assert!(set_game_option(instance.path(), "fullscreenResolution", "", "1920x1080").is_err());
+        let mode = "1920x1080@60:24";
+        set_game_option(instance.path(), "fullscreenResolution", "", mode).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{original}fullscreenResolution:{mode}\r\n")
+        );
+        assert!(
+            set_game_option(
+                instance.path(),
+                "fullscreenResolution",
+                "",
+                "1280x720@60:24"
+            )
+            .is_err()
+        );
+        set_game_option(instance.path(), "fullscreenResolution", mode, "").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn applies_graphics_presets_atomically_and_marks_manual_changes_custom() {
+        let instance = tempfile::tempdir().unwrap();
+        let path = instance.path().join(GAME_OPTIONS_PATH);
+        let original = "\u{feff}graphicsPreset:\"custom\"\r\nrenderDistance:12\r\nrenderClouds:\"true\"\r\nmaxFps:120\r\nallowCursorChanges:true";
+        fs::write(&path, original).unwrap();
+        set_game_option(instance.path(), "graphicsPreset", "\"custom\"", "\"fast\"").unwrap();
+        let fast = original
+            .replace("\"custom\"", "\"fast\"")
+            .replace("renderDistance:12", "renderDistance:8")
+            .replace("renderClouds:\"true\"", "renderClouds:\"fast\"");
+        assert_eq!(fs::read_to_string(&path).unwrap(), fast);
+        set_game_option(instance.path(), "renderDistance", "8", "10").unwrap();
+        let custom = fast
+            .replace("graphicsPreset:\"fast\"", "graphicsPreset:\"custom\"")
+            .replace("renderDistance:8", "renderDistance:10");
+        assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+
+        let duplicate = format!("{custom}\r\nrenderDistance:16");
+        fs::write(&path, &duplicate).unwrap();
+        assert!(
+            set_game_option(instance.path(), "graphicsPreset", "\"custom\"", "\"fancy\"").is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), duplicate);
     }
 
     #[test]

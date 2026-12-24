@@ -217,6 +217,23 @@ body {
   outline-offset: -2px;
 }
 
+.fov-option-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.625rem;
+  padding: 0.75rem;
+}
+
+.fov-option-row .game-option-slider {
+  flex: 1;
+  min-inline-size: 0;
+}
+
+.fov-option-row input[type="range"] {
+  block-size: 1em;
+}
+
 .saves li + li {
   border-top: 1px solid var(--divider-color);
 }

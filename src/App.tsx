@@ -1,10 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Fragment, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
+import { Fragment, type CSSProperties, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import "./App.css";
 import GameLogPreview from "./GameLogPreview";
-import GameOptions, { gameOptionCategories, type GameOption, type GameOptionCategory } from "./GameOptions";
+import GameOptions, { FieldOfViewOption, gameOptionCategories, type GameOption, type GameOptionCategory } from "./GameOptions";
+import InlineTextEdit from "./InlineTextEdit";
 import ModIcon from "./ModIcon";
 import SaveMap from "./SaveMap";
 import SaveSelect from "./SaveSelect";
@@ -375,73 +376,6 @@ function SaveInfo({ details, folder, instancePath, onEdit, showDebugInfo }: {
         open={mapOpen}
         onOpenChange={setMapOpen}
       />
-    </>
-  );
-}
-
-function InlineTextEdit({
-  value, displayValue, fieldLabel, buttonLabel, actionLabel, suffix, disabled = false, allowEmpty = false, onSave,
-}: {
-  value: string;
-  displayValue: string;
-  fieldLabel: string;
-  buttonLabel: string;
-  actionLabel: string;
-  suffix?: string;
-  disabled?: boolean;
-  allowEmpty?: boolean;
-  onSave: (value: string) => Promise<void>;
-}) {
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-  const canSave = !disabled && !saving && (allowEmpty || Boolean(draft.trim()));
-
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!canSave) return;
-    setSaving(true);
-    setError("");
-    try {
-      await onSave(draft);
-      setEditing(false);
-    } catch (error) {
-      setError(String(error));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  if (!editing) {
-    return (
-      <span className="save-name">
-        <span title={displayValue}>{displayValue}</span>
-        <button type="button" aria-label={actionLabel} disabled={disabled} onClick={() => {
-          setDraft(value);
-          setError("");
-          setEditing(true);
-        }}>{buttonLabel}</button>
-      </span>
-    );
-  }
-
-  return (
-    <>
-      <form className="save-name save-name-edit" onSubmit={submit}>
-        <input
-          aria-label={fieldLabel}
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-          disabled={saving}
-          required={!allowEmpty}
-          autoFocus
-        />
-        {suffix && <span className="save-name-suffix">{suffix}</span>}
-        <button type="submit" disabled={!canSave}>{saving ? "保存中…" : "保存"}</button>
-        <button type="button" disabled={saving} onClick={() => setEditing(false)}>取消</button>
-      </form>
-      {error && <p role="alert">{error}</p>}
     </>
   );
 }
@@ -943,14 +877,16 @@ function App() {
   }
 
   async function editGameOption(key: string, expected: string, value: string) {
-    if (!instancePath || !Array.isArray(gameOptions) || savingGameOption) return;
+    if (!instancePath || !Array.isArray(gameOptions) || savingGameOption) return false;
     setSavingGameOption(true);
     setGameOptionError(undefined);
     try {
       const updated = await invoke<GameOption[]>("set_game_option", { instancePath, key, expected, value });
       setGameOptions((current) => current === gameOptions ? updated : current);
+      return true;
     } catch (error) {
       setGameOptionError({ options: gameOptions, message: String(error) });
+      return false;
     } finally {
       setSavingGameOption(false);
     }
@@ -1159,6 +1095,7 @@ function App() {
               <p>请先选择游戏文件夹。</p>
             ) : category === "options" ? (
               <ul>
+                <FieldOfViewOption options={gameOptions} saving={savingGameOption} onChange={editGameOption} />
                 {gameOptionCategories.map(({ id, label }) => (
                   <li key={id}>
                     <button type="button" aria-pressed={optionCategory === id} onClick={() => setOptionCategory(id)}>
