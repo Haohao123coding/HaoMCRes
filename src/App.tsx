@@ -4,6 +4,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { Fragment, type CSSProperties, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import "./App.css";
 import GameLogPreview from "./GameLogPreview";
+import HelpDialog from "./HelpDialog";
 import GameOptions, { FieldOfViewOption, gameOptionCategories, type GameOption, type GameOptionCategory } from "./GameOptions";
 import InlineTextEdit from "./InlineTextEdit";
 import ModIcon from "./ModIcon";
@@ -1059,6 +1060,7 @@ function App() {
               </button>
             </>
           )}
+          <HelpDialog />
         </header>
       </div>
       <hr className="section-divider" />
