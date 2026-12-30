@@ -577,8 +577,14 @@ struct Appearance {
 }
 
 impl Appearance {
+    fn has_block_geometry(&self) -> bool {
+        self.model.is_some() || self.half.is_some() || self.faces != [0; 6]
+    }
+
     fn is_cube(&self) -> bool {
-        self.fluid.is_none() && self.model.is_none() && self.half.is_none()
+        self.model.is_none()
+            && self.half.is_none()
+            && (self.fluid.is_none() || self.has_block_geometry())
     }
 
     fn occludes_face(&self, side: usize, textures: &TextureAtlas) -> bool {
@@ -670,9 +676,11 @@ fn mesh_with_entities(
             continue;
         }
         let appearance = &mut appearances[id];
-        if let Some(fluid) = FluidState::from_block(state) {
-            appearance.fluid = Some(fluid);
-        } else if let Some(mask) = half_mask(state) {
+        appearance.fluid = FluidState::from_block(state);
+        if appearance.fluid.is_some() {
+            continue;
+        }
+        if let Some(mask) = half_mask(state) {
             let mut half = HalfAppearance {
                 mask,
                 faces: [[0; 6]; 8],
@@ -721,14 +729,24 @@ fn mesh_with_entities(
                 }
             }
         }
+
+        // Water and its host share a cell. Keep the host geometry, even for
+        // cutout cubes such as leaves, and emit water in the fluid pass.
+        if state.property("waterlogged") == Some("true") || state.is_aquatic_plant() {
+            appearance.fluid = Some(FluidState::WATER_SOURCE);
+            // An opaque missing-texture cube would completely hide the water.
+            if !appearance.has_block_geometry() {
+                preview.has_missing_textures = true;
+            }
+        }
     }
 
     let cube_or_half = |id: u32| {
         let appearance = &appearances[id as usize];
-        if appearance.model.is_some() || appearance.fluid.is_some() {
-            0
-        } else {
+        if appearance.half.is_some() || appearance.is_cube() {
             id
+        } else {
+            0
         }
     };
     for axis in 0..3 {
@@ -863,7 +881,7 @@ fn mesh_with_entities(
         }
     }
     fluids::emit(grid, &appearances, assets.as_mut(), &mut preview)?;
-    preview.has_missing_textures = preview
+    preview.has_missing_textures |= preview
         .faces
         .iter()
         .chain(&preview.half_faces)
@@ -1071,6 +1089,28 @@ mod tests {
     }
 
     #[test]
+    fn missing_waterlogged_models_do_not_hide_water_behind_placeholder_cubes() {
+        let mut grid = BlockGrid::new([1, 1, 1]).unwrap();
+        for state in [
+            "minecraft:oak_fence[waterlogged=true]",
+            "minecraft:seagrass",
+        ] {
+            let id = grid.register(parse_state(state.into()));
+            grid.insert([0, 0, 0], id);
+            let preview = mesh(&grid, None).unwrap();
+            assert!(preview.has_missing_textures);
+            assert!(preview.faces.is_empty());
+            assert_eq!(preview.model_faces.len(), 6);
+            assert!(
+                preview
+                    .model_faces
+                    .iter()
+                    .all(|f| preview.textures.modes[f.material as usize] == 2)
+            );
+        }
+    }
+
+    #[test]
     fn mixed_water_levels_share_corners_and_hide_internal_faces() {
         let mut grid = BlockGrid::new([3, 2, 1]).unwrap();
         for (pos, level) in [
@@ -1212,6 +1252,89 @@ mod tests {
                 .half_faces
                 .iter()
                 .any(|face| face[..4] == [-2, 1, 1, 0])
+        );
+    }
+
+    #[test]
+    fn waterlogged_half_blocks_preserve_geometry_and_only_fill_empty_parts() {
+        let render = |state: &str| {
+            let mut grid = BlockGrid::new([1, 1, 1]).unwrap();
+            let id = grid.register(parse_state(state.into()));
+            grid.insert([0, 0, 0], id);
+            mesh(&grid, None).unwrap()
+        };
+        for state in [
+            "oak_slab[type=bottom,waterlogged=true]",
+            "oak_slab[type=top,waterlogged=true]",
+            "oak_stairs[facing=west,half=bottom,shape=straight,waterlogged=true]",
+            "oak_stairs[facing=east,half=top,shape=inner_left,waterlogged=true]",
+            "oak_stairs[facing=south,half=bottom,shape=outer_right,waterlogged=true]",
+        ] {
+            let dry = render(&state.replace("true", "false"));
+            let wet = render(state);
+            assert_eq!(wet.half_faces, dry.half_faces);
+            assert!(!wet.half_faces.is_empty() && dry.model_faces.is_empty());
+            assert!(!wet.model_faces.is_empty());
+            let mask = half_mask(&parse_state(state.into())).unwrap();
+            let mut horizontal_area = 0.0;
+            for face in &wet.model_faces {
+                assert_eq!(wet.textures.modes[face.material as usize], 2);
+                horizontal_area += face.u[0] * face.v[2];
+                for u in [0.25, 0.75] {
+                    for v in [0.25, 0.75] {
+                        let cell = std::array::from_fn(|axis| {
+                            let p = face.origin[axis] + u * face.u[axis] + v * face.v[axis];
+                            usize::from(p >= 0.5)
+                        });
+                        assert_eq!(mask & (1 << half_cell(cell)), 0, "{state}");
+                    }
+                }
+            }
+            assert_eq!(horizontal_area, (!mask).count_ones() as f32 / 4.0);
+        }
+    }
+
+    #[test]
+    fn waterlogged_slab_shares_water_surface_and_hides_internal_faces() {
+        let mut grid = BlockGrid::new([2, 2, 1]).unwrap();
+        let slab = grid.register(parse_state(
+            "minecraft:oak_slab[type=bottom,waterlogged=true]".into(),
+        ));
+        let water = grid.register(parse_state("minecraft:water[level=0]".into()));
+        grid.insert([0, 0, 0], slab);
+        grid.insert([1, 0, 0], water);
+        let preview = mesh(&grid, None).unwrap();
+        let top = |x: f32| {
+            preview
+                .model_faces
+                .iter()
+                .find(|f| f.origin[0] == x && matches!(f.uv, Some(FluidUv::FlowSurface)))
+                .unwrap()
+        };
+        let left = top(0.0);
+        let right = top(1.0);
+        assert!((left.origin[1] + left.u[1] - right.origin[1]).abs() < 1e-6);
+        assert!(left.origin[1] > 0.5);
+        assert!(
+            !preview
+                .model_faces
+                .iter()
+                .any(|f| f.origin[0] == 1.0 && f.u[2] == 1.0)
+        );
+
+        grid.insert([0, 1, 0], water);
+        let stacked = mesh(&grid, None).unwrap();
+        assert!(
+            !stacked
+                .model_faces
+                .iter()
+                .any(|f| f.origin[0] == 0.0 && f.origin[1] <= 1.0 && f.v[2] > 0.0)
+        );
+        assert!(
+            stacked
+                .model_faces
+                .iter()
+                .any(|f| f.origin == [0.0, 0.5, 0.0] && f.v[1] == 0.5)
         );
     }
 
@@ -1596,6 +1719,27 @@ mod tests {
         assert_eq!(touching.textures.modes[material], 1);
         assert_eq!(tile[0].to_be_bytes(), [4, 8, 0, 0]);
         assert_eq!(tile[255].to_be_bytes(), [11, 15, 0, 255]);
+
+        let wet_fence = grid.register(parse_state(
+            "minecraft:oak_fence[east=true,waterlogged=true]".into(),
+        ));
+        grid.insert([0, 0, 0], wet_fence);
+        grid.insert([1, 0, 0], 0);
+        let wet = render(&grid);
+        assert_eq!(wet.faces, connected.faces);
+        assert_eq!(
+            wet.model_faces
+                .iter()
+                .filter(|f| wet.textures.modes[f.material as usize] != 2)
+                .count(),
+            connected.model_faces.len()
+        );
+        assert!(
+            wet.model_faces
+                .iter()
+                .any(|f| f.light == -1.0 && wet.textures.modes[f.material as usize] == 2)
+        );
+        assert!(!wet.has_missing_textures);
     }
 
     #[test]

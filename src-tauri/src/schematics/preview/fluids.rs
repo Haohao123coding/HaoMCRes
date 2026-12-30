@@ -1,6 +1,6 @@
 use super::{
     Appearance, BlockGrid, BlockState, FluidKind, FluidUv, MAX_FACES, ModelFace, SchematicPreview,
-    SchematicTextures, TILE_PIXELS, merge_faces, too_many_faces,
+    SchematicTextures, TILE_PIXELS, half_cell, merge_faces, too_many_faces,
 };
 use std::io;
 
@@ -22,6 +22,11 @@ pub(super) struct FluidState {
 }
 
 impl FluidState {
+    pub(super) const WATER_SOURCE: Self = Self {
+        kind: FluidKind::Water,
+        level: 0,
+    };
+
     pub(super) fn from_block(block: &BlockState) -> Option<Self> {
         let kind = match block
             .name()
@@ -116,8 +121,24 @@ pub(super) fn emit(
                     && (id == 0
                         || !appearances[id as usize].occludes_face(side ^ 1, &preview.textures))
             });
+            let [x, y, z] = pos.map(|value| value as f32);
+            let occupied = appearances[id as usize]
+                .half
+                .as_ref()
+                .map_or(0, |half| half.mask);
             if open[2] {
-                bottoms[index] = material.still + 1;
+                if occupied & LOWER == 0 {
+                    bottoms[index] = material.still + 1;
+                } else if occupied & LOWER != LOWER {
+                    horizontal(
+                        preview,
+                        [x, y, z],
+                        occupied,
+                        [0.0; 4],
+                        material.still,
+                        false,
+                    )?;
+                }
             }
             if [0, 1, 3, 4, 5].into_iter().all(|side| !open[side]) {
                 continue;
@@ -136,10 +157,10 @@ pub(super) fn emit(
                 [1.0; 4]
             };
             let [nw, ne, sw, se] = heights;
-            let [x, y, z] = pos.map(|value| value as f32);
             let lava = fluid.kind == FluidKind::Lava;
-            if open[3] {
-                if fluid.level == 0
+            if open[3] && occupied & UPPER != UPPER {
+                if occupied & UPPER == 0
+                    && fluid.level == 0
                     && heights
                         .iter()
                         .all(|&height| (height - SOURCE_HEIGHT).abs() < EPSILON)
@@ -148,22 +169,12 @@ pub(super) fn emit(
                 } else {
                     let flowing = fluid.level != 0
                         || heights.iter().any(|&height| (height - nw).abs() >= EPSILON);
-                    push(
-                        preview,
-                        ModelFace {
-                            origin: [x, y + nw, z],
-                            u: [1.0, ne - nw, 0.0],
-                            v: [0.0, sw - nw, 1.0],
-                            bend: Some(se - ne - sw + nw),
-                            material: if flowing {
-                                material.flow
-                            } else {
-                                material.still
-                            },
-                            light: -1.0,
-                            uv: flowing.then_some(FluidUv::FlowSurface),
-                        },
-                    )?;
+                    let tile = if flowing {
+                        material.flow
+                    } else {
+                        material.still
+                    };
+                    horizontal(preview, [x, y, z], occupied, heights, tile, flowing)?;
                 }
             }
 
@@ -175,8 +186,10 @@ pub(super) fn emit(
             ] {
                 if open[side] {
                     let glass = appearances[neighbors[side] as usize].join;
-                    push(
+                    vertical(
                         preview,
+                        occupied,
+                        side,
                         ModelFace {
                             origin,
                             u: span,
@@ -228,6 +241,115 @@ pub(super) fn emit(
                 )?;
             }
         }
+    }
+    Ok(())
+}
+
+// half_cell([x, y, z]) = x + 2*y + 4*z. Waterlogged slabs and stairs
+// contain source water, so the free surface is always above half height.
+const LOWER: u8 = 0b0011_0011;
+const UPPER: u8 = !LOWER;
+
+fn horizontal(
+    preview: &mut SchematicPreview,
+    [x, y, z]: [f32; 3],
+    occupied: u8,
+    [nw, ne, sw, se]: [f32; 4],
+    material: u32,
+    flowing: bool,
+) -> io::Result<()> {
+    let top = nw > 0.0;
+    let mask = if top { UPPER } else { LOWER };
+    let face = ModelFace {
+        origin: [x, y + nw, z],
+        u: [1.0, ne - nw, 0.0],
+        v: [0.0, sw - nw, 1.0],
+        bend: Some(se - ne - sw + nw),
+        material,
+        light: if top { -1.0 } else { 0.5 },
+        uv: Some(if flowing {
+            FluidUv::FlowSurface
+        } else {
+            FluidUv::Repeat
+        }),
+    };
+    if occupied & mask == 0 {
+        return push(preview, face);
+    }
+    // Interpolate along the same edges as the adjacent full water cells.
+    let height = |u: f32, v: f32| (nw + (ne - nw) * u) * (1.0 - v) + (sw + (se - sw) * u) * v;
+    for dx in 0..2 {
+        for dz in 0..2 {
+            if occupied & (1 << half_cell([dx, usize::from(top), dz])) != 0 {
+                continue;
+            }
+            let (u, v) = (dx as f32 * 0.5, dz as f32 * 0.5);
+            let h = height(u, v);
+            push(
+                preview,
+                ModelFace {
+                    origin: [x + u, y + h, z + v],
+                    u: [0.5, height(u + 0.5, v) - h, 0.0],
+                    v: [0.0, height(u, v + 0.5) - h, 0.5],
+                    bend: Some((se - ne - sw + nw) * 0.25),
+                    ..face
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn vertical(
+    preview: &mut SchematicPreview,
+    occupied: u8,
+    side: usize,
+    face: ModelFace,
+) -> io::Result<()> {
+    if occupied == 0 {
+        return push(preview, face);
+    }
+    // Split the side only if its two columns have different solid halves.
+    let axis = side / 2;
+    let axis_along = 2 - axis;
+    let ranges = [0, 1].map(|i| {
+        let mut cell = [0; 3];
+        cell[axis] = side % 2;
+        cell[axis_along] = i;
+        let bottom = 1 << half_cell(cell);
+        (occupied & bottom != 0, occupied & (bottom << 2) != 0)
+    });
+    let count = if ranges[0] == ranges[1] { 1 } else { 2 };
+    let width = 1.0 / count as f32;
+    for (i, (lower, upper)) in ranges.into_iter().take(count).enumerate() {
+        if lower && upper {
+            continue;
+        }
+        let start = i as f32 * width;
+        let floor = if lower { 0.5 } else { 0.0 };
+        let slope = if upper {
+            0.0
+        } else {
+            face.bend.unwrap_or_default()
+        };
+        let height = if upper {
+            0.5
+        } else {
+            face.v[1] + start * slope
+        };
+        let mut origin = face.origin;
+        origin[axis_along] += start;
+        origin[1] += floor;
+        push(
+            preview,
+            ModelFace {
+                origin,
+                u: face.u.map(|v| v * width),
+                v: [0.0, height - floor, 0.0],
+                bend: Some(slope * width),
+                ..face
+            },
+        )?;
     }
     Ok(())
 }

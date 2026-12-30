@@ -39,7 +39,7 @@ export type SchematicMesh = {
 
 const faceSize = 13;
 const tileSize = 16;
-const uvMappings = { repeat: 1, flowSurface: -1, flowSide: -2 };
+const uvMappings = { repeat: -3, flowSurface: -1, flowSide: -2 };
 
 const vertexSource = `#version 300 es
 layout(location = 0) in vec3 origin;
@@ -62,14 +62,25 @@ void main() {
   point.y += corner.x * corner.y * bend;
   vec3 projected = projection * (point - center);
   gl_Position = vec4(projected.xy + offset, projected.z, 1.0);
-  if (material.z == ${uvMappings.flowSurface}.0) {
-    vec2 slope = -vec2(edgeU.y, edgeV.y) - vec2(0.5 * bend);
+  // A water face can coincide with a fence end or a trapdoor. Resolve
+  // depth ties in favor of the solid face without separating water cells.
+  if (material.z < 0.0) {
+    float depthPerBlock = length(vec3(projection[0].z, projection[1].z, projection[2].z));
+    gl_Position.z += max(0.0000005, 0.0002 * depthPerBlock);
+  }
+  // Keep clipped water faces in the original block's texture coordinates.
+  if (material.z == ${uvMappings.repeat}.0) {
+    tileUv = fract(origin.xz) + corner * vec2(edgeU.x, edgeV.z);
+  } else if (material.z == ${uvMappings.flowSurface}.0) {
+    vec2 span = vec2(edgeU.x, edgeV.z);
+    vec2 slope = -(vec2(edgeU.y, edgeV.y) + vec2(0.5 * bend)) / span;
     vec2 downhill = dot(slope, slope) > 0.000001 ? normalize(slope) : vec2(0.0, 1.0);
     vec2 across = vec2(downhill.y, -downhill.x);
-    vec2 centered = corner - 0.5;
+    vec2 centered = fract(origin.xz) + corner * span - 0.5;
     tileUv = 0.5 + 0.5 * vec2(dot(centered, across), dot(centered, downhill));
   } else if (material.z == ${uvMappings.flowSide}.0) {
-    tileUv = 0.5 * vec2(corner.x, 1.0 - (point.y - origin.y));
+    float along = fract(origin.x) + fract(origin.z) + corner.x * (edgeU.x + edgeU.z);
+    tileUv = 0.5 * vec2(along, 1.0 - (point.y - floor(origin.y)));
   } else {
     tileUv = material.z == 0.0 ? corner : corner * vec2(length(edgeU), length(edgeV)) * material.z;
   }
