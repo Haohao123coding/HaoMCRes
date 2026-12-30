@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { createBlockRenderer, type SchematicMesh } from "./SchematicBlockRenderer";
+import SchematicEntities, { entityLocation, entityTitle } from "./SchematicEntities";
 
 type Vector = readonly [x: number, y: number, z: number];
 type View = { yaw: number; pitch: number; zoom: number; panX: number; panY: number };
@@ -53,21 +54,70 @@ function createProjection({ yaw, pitch }: View): Project {
   };
 }
 
-function drawBlocks(renderer: NonNullable<ReturnType<typeof createBlockRenderer>>, { width, height }: Size, view: View, project: Project) {
-  const [x, y, z] = renderer.extent;
+function camera([x, y, z]: Vector, { width, height }: Size) {
   const topPadding = Math.min(30, height * 0.2);
   const availableHeight = height - topPadding;
   const diagonal = Math.hypot(x, y, z);
-  const scale = 0.84 * view.zoom * Math.min(width / Math.hypot(x, z), availableHeight / diagonal);
+  const unit = 0.84 * Math.min(width / Math.hypot(x, z), availableHeight / diagonal);
+  return { topPadding, diagonal, unit };
+}
+
+function relative([x, y, z]: Vector, dimensions: Vector): Vector {
+  return [x - dimensions[0] / 2, y - dimensions[1] / 2, z - dimensions[2] / 2];
+}
+
+type Marker = { x: number; y: number; index: number };
+
+function drawScene(renderer: ReturnType<typeof createBlockRenderer>, context: CanvasRenderingContext2D,
+  { width, height }: Size, view: View, project: Project, mesh: SchematicMesh,
+  showEntities: boolean, showMarkers: boolean, selected: number) {
+  const { topPadding, diagonal, unit } = camera(renderer?.extent ?? mesh.dimensions, { width, height });
+  const scale = unit * view.zoom;
   const matrix = axes.flatMap(({ direction }) => {
     const point = project(direction);
     return [2 * point.x * scale / width, -2 * point.y * scale / height, -2 * point.depth / diagonal];
   });
-  renderer.draw(
+  const offsetX = view.panX * view.zoom;
+  const offsetY = view.panY * view.zoom + topPadding / 2;
+  renderer?.draw(
     matrix,
-    2 * view.panX * view.zoom / width,
-    -(topPadding + 2 * view.panY * view.zoom) / height,
+    2 * offsetX / width,
+    -2 * offsetY / height,
+    showEntities,
   );
+
+  const markers: Marker[] = [];
+  if (!showEntities) return markers;
+  const drawMarker = ({ x, y, index }: Marker) => {
+    const highlight = index === selected;
+    context.beginPath();
+    context.arc(x, y, highlight ? 6 : 3.5, 0, 2 * Math.PI);
+    context.fillStyle = highlight ? "#fff" : "#ffce64";
+    context.fill();
+    context.lineWidth = 1.5;
+    context.strokeStyle = "#482609";
+    context.stroke();
+    if (highlight) {
+      context.beginPath();
+      context.arc(x, y, 10, 0, 2 * Math.PI);
+      context.strokeStyle = "#ffce64";
+      context.lineWidth = 2.5;
+      context.stroke();
+    }
+  };
+  let highlight: Marker | undefined;
+  for (const [index, entity] of mesh.entities.entries()) {
+    const point = project(relative(entity.position, mesh.dimensions));
+    const x = width / 2 + offsetX + point.x * scale;
+    const y = height / 2 + offsetY + point.y * scale;
+    if (x < -10 || x > width + 10 || y < -10 || y > height + 10) continue;
+    const marker = { x, y, index };
+    markers.push(marker);
+    if (index === selected) highlight = marker;
+    else if (!renderer || !entity.modeled || showMarkers || scale < 8) drawMarker(marker);
+  }
+  if (highlight) drawMarker(highlight);
+  return markers;
 }
 
 function drawAxes(context: CanvasRenderingContext2D, { width, height }: Size, project: Project) {
@@ -157,8 +207,15 @@ export default function SchematicPreview({ instancePath, relativePath, replaceme
 }
 
 function SchematicViewport({ preview }: { preview: SchematicMesh }) {
-  const { dimensions } = preview;
-  const hasFaces = preview.faces.length > 0 || preview.halfFaces.length > 0 || preview.modelFaces.length > 0;
+  const { dimensions, entities } = preview;
+  const hasBlocks = preview.faces.length > 0 || preview.halfFaces.length > 0 || preview.modelFaces.length > 0;
+  const hasFaces = hasBlocks || preview.entityFaces.length > 0;
+  const [showEntities, setShowEntities] = useState(true);
+  const [showMarkers, setShowMarkers] = useState(false);
+  const [selected, setSelected] = useState(-1);
+  const [hovered, setHovered] = useState(-1);
+  const current = showEntities && entities[hovered >= 0 ? hovered : selected];
+  const markers = useRef<Marker[]>([]);
   const [view, setView] = useState(initialView);
   const [size, setSize] = useState<Size>({ width: 0, height: 0 });
   const [contextVersion, setContextVersion] = useState(0);
@@ -236,18 +293,44 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
       if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
     }
     const project = createProjection(view);
-    if (renderer.current) drawBlocks(renderer.current, size, view, project);
 
     const context = directions.getContext("2d");
     if (!context) return;
 
     context.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
     context.clearRect(0, 0, width, height);
+    markers.current = drawScene(renderer.current, context, size, view, project, preview, showEntities, showMarkers, selected);
     drawAxes(context, size, project);
-  }, [contextVersion, preview, size, view]);
+  }, [contextVersion, preview, size, view, showEntities, showMarkers, selected]);
+
+  function locate(index: number) {
+    const point = createProjection(view)(relative(entities[index].position, dimensions));
+    const { unit } = camera(renderer.current?.extent ?? dimensions, size);
+    setShowEntities(true);
+    setSelected(index);
+    setHovered(-1);
+    setView({ ...view, panX: -point.x * unit, panY: -point.y * unit,
+      zoom: Math.max(view.zoom, Math.min(5, 42 / unit)) });
+    viewport.current?.scrollIntoView({ block: "nearest" });
+  }
+
+  function markerAt(event: PointerEvent<HTMLDivElement>) {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    let closest = -1;
+    let distance = 12 ** 2;
+    for (const { x, y, index } of markers.current) {
+      const d = (x - (event.clientX - bounds.left)) ** 2 + (y - (event.clientY - bounds.top)) ** 2;
+      if (d < distance) {
+        closest = index;
+        distance = d;
+      }
+    }
+    return closest;
+  }
 
   function startDrag(event: PointerEvent<HTMLDivElement>) {
     if (!event.isPrimary || event.button < 0 || event.button > 2 || drag.current) return;
+    setHovered(-1);
     const pan = event.button !== 0 || event.shiftKey;
     if (event.button === 1) event.preventDefault();
     event.currentTarget.focus({ preventScroll: true });
@@ -257,6 +340,10 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
 
   function moveDrag(event: PointerEvent<HTMLDivElement>) {
     const start = drag.current;
+    if (!start) {
+      setHovered(markerAt(event));
+      return;
+    }
     if (start?.id !== event.pointerId) return;
     const x = event.clientX - start.x;
     const y = event.clientY - start.y;
@@ -264,7 +351,12 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
   }
 
   function endDrag(event: PointerEvent<HTMLDivElement>) {
-    if (drag.current?.id === event.pointerId) drag.current = null;
+    const start = drag.current;
+    if (start?.id !== event.pointerId) return;
+    if (event.type === "pointerup" && !start.pan && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 3) {
+      setSelected(markerAt(event));
+    }
+    drag.current = null;
   }
 
   function changeViewWithKeyboard(event: KeyboardEvent<HTMLDivElement>) {
@@ -288,10 +380,21 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
   return (
     <>
       <div className="resource-preview-controls">
-        <button type="button" onClick={() => setView(initialView)}>重置视角</button>
-        {!hasFaces && <span>没有可显示的方块</span>}
+        <button type="button" onClick={() => { setView(initialView); setSelected(-1); }}>重置视角</button>
+        {entities.length > 0 && <>
+          <label>
+            <input type="checkbox" checked={showEntities} onChange={event => setShowEntities(event.target.checked)} />
+            显示实体（{entities.length.toLocaleString()}）
+          </label>
+          <label>
+            <input type="checkbox" checked={showMarkers} disabled={!showEntities} onChange={event => setShowMarkers(event.target.checked)} />
+            标记位置
+          </label>
+        </>}
+        {!hasBlocks && (!showEntities || !entities.length) && <span>没有可显示的方块</span>}
+        {preview.skippedEntities > 0 && <span role="status">有 {preview.skippedEntities} 个实体因数据不完整或超出预览上限未显示。</span>}
         {preview.hasMissingTextures && <span role="status">有方块纹理错误</span>}
-        {hasFaces && (
+        {hasBlocks && (
           <span>{preview.textureSource
             ? `纹理版本 ${preview.textureSource.version}${preview.textureSource.fallback ? "（回退）" : ""}`
             : "未找到可用的客户端纹理，使用备用材质"}</span>
@@ -306,6 +409,7 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
         tabIndex={0}
         onPointerDown={startDrag}
         onPointerMove={moveDrag}
+        onPointerLeave={() => setHovered(-1)}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
         onLostPointerCapture={endDrag}
@@ -314,8 +418,12 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
       >
         <canvas ref={blockCanvas} className="schematic-preview-canvas" aria-hidden="true" hidden={!hasFaces || renderError} />
         <canvas ref={axisCanvas} className="schematic-preview-canvas" aria-hidden="true" />
-        <div className="resource-preview-readout"><span>X {dimensions[0]} × Y {dimensions[1]} × Z {dimensions[2]} 方块</span></div>
+        <div className="resource-preview-readout">
+          <span>X {dimensions[0]} × Y {dimensions[1]} × Z {dimensions[2]} 方块</span>
+          {current && <span className="entity-readout">{entityTitle(current)} · {entityLocation(current)}</span>}
+        </div>
       </div>
+      {entities.length > 0 && <SchematicEntities entities={entities} selected={selected} onLocate={locate} />}
     </>
   );
 }

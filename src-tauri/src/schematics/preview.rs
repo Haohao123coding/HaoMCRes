@@ -1,4 +1,4 @@
-use super::{Dimensions, extension, metadata_from_tags, parse_tags, read_nbt, schematic_file};
+use super::{Dimensions, entities, extension, parse_tags, read_nbt, schematic_file};
 use crate::{
     client_jar,
     map_biomes::BlockState,
@@ -19,6 +19,7 @@ const MAX_FACES: usize = 200_000;
 const MAX_TEXTURES: usize = 2048;
 const FALLBACK_BLOCK: u32 = 1;
 
+mod entity_models;
 mod fluids;
 use fluids::FluidState;
 
@@ -31,6 +32,9 @@ pub struct SchematicPreview {
     // Same layout, but measured in half-block units and sampled with cropped tiles.
     half_faces: Vec<[i32; 7]>,
     model_faces: Vec<ModelFace>,
+    entities: Vec<entities::Entity>,
+    entity_faces: Vec<ModelFace>,
+    skipped_entities: usize,
     has_missing_textures: bool,
     textures: TextureAtlas,
     texture_source: Option<TextureSource>,
@@ -287,11 +291,24 @@ pub(super) fn preview_bytes(
     extension: &str,
 ) -> io::Result<SchematicPreview> {
     let grid = decode(bytes, extension)?;
-    let version = parse_tags(bytes, extension)
-        .ok()
-        .and_then(|(tags, _)| metadata_from_tags(tags).data_version);
+    let (tags, _) = parse_tags(bytes, extension).unwrap_or_default();
+    let version = tags.minecraft_data_version.or(tags.data_version);
+    let count = entities::count(&tags);
+    let mut entities = entities::collect(tags);
     let source = client_jar::schematic_clients(instance_path, version).find_map(|client| {
         let assets = SchematicTextures::open(&client.path)?;
+        if !entities.is_empty() {
+            let names = client_jar::language_entries(
+                instance_path,
+                &client.path,
+                Some(&client.version),
+                "entity.",
+            );
+            for entity in &mut entities {
+                let key = format!("entity.{}", entity.id.replace([':', '/'], "."));
+                entity.name = names.get(&key).cloned();
+            }
+        }
         Some((
             assets,
             TextureSource {
@@ -300,7 +317,9 @@ pub(super) fn preview_bytes(
             },
         ))
     });
-    mesh(&grid, source)
+    let mut preview = mesh_with_entities(&grid, source, entities)?;
+    preview.skipped_entities = count - preview.entities.len();
+    Ok(preview)
 }
 
 fn decode(bytes: &[u8], extension: &str) -> io::Result<BlockGrid> {
@@ -502,21 +521,17 @@ fn decode_litematic(litematic: Litematic) -> io::Result<BlockGrid> {
     let mut regions = Vec::new();
     let mut cells = 0;
     for region in litematic.regions.into_values() {
-        let Dimensions { x, y, z } = region.position;
-        let position = [x, y, z].map(i64::from);
-        let Dimensions { x, y, z } = region.size;
-        let signed_size = [x, y, z].map(i64::from);
-        let size = signed_size.map(|value| value.unsigned_abs() as usize);
+        let start = region.position.region_start(region.size);
+        let size = region
+            .size
+            .axes()
+            .map(|value| value.unsigned_abs() as usize);
         let count = volume(size)?;
         cells += count;
         if cells > MAX_CELLS {
             return Err(io::Error::other("投影区域过大，无法预览。"));
         }
-        let mut start = position;
-        for (axis, length) in signed_size.into_iter().enumerate() {
-            if length < 0 {
-                start[axis] += length + 1;
-            }
+        for axis in 0..3 {
             min[axis] = min[axis].min(start[axis]);
             max[axis] = max[axis].max(start[axis] + size[axis] as i64);
         }
@@ -618,28 +633,33 @@ fn half_mask(state: &BlockState) -> Option<u8> {
     Some(mask)
 }
 
-fn mesh(
+fn mesh_with_entities(
     grid: &BlockGrid,
     source: Option<(SchematicTextures, TextureSource)>,
+    entities: Vec<entities::Entity>,
 ) -> io::Result<SchematicPreview> {
     let mut preview = SchematicPreview {
         dimensions: grid.size,
         faces: Vec::new(),
         half_faces: Vec::new(),
         model_faces: Vec::new(),
+        entities,
+        entity_faces: Vec::new(),
+        skipped_entities: 0,
         has_missing_textures: false,
         textures: TextureAtlas::new(),
         texture_source: None,
     };
-    if grid.cells.iter().all(|&cell| cell == 0) {
-        return Ok(preview);
-    }
-
-    let mut appearances = vec![Appearance::default(); grid.palette.len() + 2];
     let mut assets = source.map(|(assets, texture_source)| {
         preview.texture_source = Some(texture_source);
         assets
     });
+    if grid.cells.iter().all(|&cell| cell == 0) {
+        entity_models::emit(&mut preview, assets.as_mut());
+        return Ok(preview);
+    }
+
+    let mut appearances = vec![Appearance::default(); grid.palette.len() + 2];
     let mut used = vec![false; appearances.len()];
     for &cell in &grid.cells {
         used[cell as usize] = true;
@@ -850,6 +870,7 @@ fn mesh(
         .map(|face| face[6] as u32)
         .chain(preview.model_faces.iter().map(|face| face.material))
         .any(|material| preview.textures.is_missing(material));
+    entity_models::emit(&mut preview, assets.as_mut());
     Ok(preview)
 }
 
@@ -994,6 +1015,13 @@ mod tests {
     use fastnbt::Value::{self, *};
     use std::{fs, io::Write};
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    fn mesh(
+        grid: &BlockGrid,
+        source: Option<(SchematicTextures, TextureSource)>,
+    ) -> io::Result<SchematicPreview> {
+        mesh_with_entities(grid, source, Vec::new())
+    }
 
     fn compound(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
         Compound(
@@ -1230,6 +1258,156 @@ mod tests {
             .write_image_data(&pixels)
             .unwrap();
         bytes
+    }
+
+    #[test]
+    fn entities_use_primary_region_corner_and_the_same_preview_origin_as_blocks() {
+        let data = fastnbt::nbt!({
+            "MinecraftDataVersion":4903,"Version":7,
+            "Regions":{
+                "a":{"Size":{"x":-5,"y":4,"z":5},"Position":{"x":7,"y":-1,"z":1},
+                    "BlockStatePalette":[{"Name":"minecraft:air"}],"BlockStates":[L;0,0,0,0],
+                    "Entities":[
+                        {"id":"minecraft:minecart","Pos":[-3.25,0.0,2.0],"Rotation":[90.0f32,0.0f32],
+                         "Passengers":[{"id":"minecraft:villager","Pos":[1500.0,64.0,3000.0]}]},
+                        {"id":"minecraft:armor_stand","Pos":[-1.5,0.0,0.5]},
+                        {"id":"minecraft:hopper_minecart","Pos":[-0.5,0.0,3.5]},
+                        {"id":"minecraft:creeper","Pos":[-2.5,0.0,4.5]}
+                    ]},
+                "b":{"Size":{"x":3,"y":4,"z":5},"Position":{"x":8,"y":-1,"z":1},
+                    "BlockStatePalette":[{"Name":"minecraft:air"}],"BlockStates":[L;0,0],
+                    "Entities":[
+                        {"id":"minecraft:item_frame","Pos":[0.5,1.5,4.0],"Facing":3i8,"Item":{"id":"minecraft:diamond"}},
+                        {"id":"example:robot","Pos":[1.0,1.0,1.5],"CustomName":{"text":"运输员"}},
+                        {"id":"minecraft:chest_minecart","Pos":[2.25,0.0,2.5]}
+                    ]}
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = fastnbt::to_bytes(&data).unwrap();
+        let tags = parse_tags(&bytes, "litematic").unwrap().0;
+        assert_eq!(super::super::metadata_from_tags(tags).entity_count, 8);
+        let mesh = preview_bytes(dir.path(), &bytes, "litematic").unwrap();
+        assert!(mesh.faces.is_empty() && !mesh.entity_faces.is_empty());
+        assert_eq!(mesh.entities.len(), 8);
+        let cart = &mesh.entities[0];
+        assert_eq!(cart.position, [0.75, 0., 2.]);
+        assert_eq!(cart.yaw, 90.);
+        assert!(cart.modeled);
+        assert!(mesh.entities[1].passenger);
+        assert_eq!(mesh.entities[1].position, cart.position);
+        assert_eq!(mesh.entities[5].region.as_deref(), Some("b"));
+        assert_eq!(mesh.entities[5].item.as_deref(), Some("minecraft:diamond"));
+        assert_eq!(mesh.entities[6].position, [6., 1., 1.5]);
+        assert_eq!(mesh.entities[6].custom_name.as_deref(), Some("运输员"));
+        assert!(!mesh.entities[6].modeled);
+        assert!(mesh.entity_faces.iter().all(|f| f.material != 0));
+    }
+
+    #[test]
+    fn reads_entity_wrappers_and_ignores_block_entities_and_bad_positions() {
+        use fastnbt::nbt;
+        let dir = tempfile::tempdir().unwrap();
+        for (ext, data) in [
+            (
+                "schem",
+                nbt!({"Schematic":{
+                    "Width":1i16,"Height":2i16,"Length":1i16,"Offset":[I;10,30,40],
+                    "Blocks":{"Palette":{"minecraft:air":0},"Data":[B;0,0],"BlockEntities":[{"Id":"minecraft:chest","Pos":[I;0,0,0]}]},
+                    "Entities":[{"Id":"minecraft:armor_stand","Pos":[0.5,0.0,0.5],"Data":{"Rotation":[45.0f32,0.0f32]}}]
+                }}),
+            ),
+            (
+                "schem",
+                nbt!({"Width":1i16,"Height":2i16,"Length":1i16,
+                    "Palette":{"minecraft:air":0},"BlockData":[B;0,0],
+                    "Entities":[{"Id":"minecraft:armor_stand","Pos":[0.5,0.0,0.5],"Rotation":[45.0f32,0.0f32]}]
+                }),
+            ),
+            (
+                "nbt",
+                nbt!({"size":[1,2,1],"palette":["minecraft:air"],"blocks":[],
+                    "entities":[{"pos":[0.5,0.0,0.5],"nbt":{"id":"armor_stand","Pos":[20.,33.,20.],"Rotation":[45.0f32,0.0f32]}}]
+                }),
+            ),
+            (
+                "schematic",
+                nbt!({"Width":1i16,"Height":2i16,"Length":1i16,"Blocks":[B;0,0],
+                    "TileEntities":[{"id":"Furnace"}],
+                    "Entities":[{"id":"minecraft:armor_stand","Pos":[0.5,0.0,0.5],"Rotation":[45.0f32,0.0f32]},
+                        {"id":"example:bad","Pos":[0.,1.]},{"Pos":[1.,2.,3.]}]
+                }),
+            ),
+        ] {
+            let mesh = preview_bytes(dir.path(), &fastnbt::to_bytes(&data).unwrap(), ext).unwrap();
+            assert_eq!(mesh.entities.len(), 1);
+            assert_eq!(
+                mesh.skipped_entities,
+                if ext == "schematic" { 2 } else { 0 }
+            );
+            let entity = &mesh.entities[0];
+            assert_eq!(entity.position, [0.5, 0., 0.5]);
+            assert_eq!(entity.id, "minecraft:armor_stand");
+            assert_eq!(entity.yaw, 45.);
+            assert!(entity.modeled);
+        }
+    }
+
+    #[test]
+    fn uses_local_names_skins_and_item_textures_in_mixed_previews() {
+        let instance = tempfile::tempdir().unwrap();
+        let mut jar = ZipWriter::new(fs::File::create(instance.path().join("client.jar")).unwrap());
+        let mut write = |name: &str, bytes: &[u8]| {
+            jar.start_file(name, SimpleFileOptions::default()).unwrap();
+            jar.write_all(bytes).unwrap();
+        };
+        write("net/minecraft/client/main/Main.class", b"");
+        write("version.json", br#"{"world_version":4903}"#);
+        write(
+            "assets/minecraft/lang/zh_cn.json",
+            r#"{"entity.minecraft.creeper":"苦力怕","entity.minecraft.item_frame":"物品展示框"}"#
+                .as_bytes(),
+        );
+        write(
+            "assets/minecraft/textures/block/stone.png",
+            &png(|_| [136, 136, 136, 255]),
+        );
+        write(
+            "assets/minecraft/textures/entity/creeper/creeper.png",
+            &png(|_| [0, 201, 0, 255]),
+        );
+        write(
+            "assets/minecraft/textures/item/diamond.png",
+            &png(|_| [20, 221, 242, 255]),
+        );
+        write(
+            "assets/minecraft/blockstates/stone.json",
+            br#"{"variants":{"":{"model":"block/stone"}}}"#,
+        );
+        write("assets/minecraft/models/block/stone.json", br#"{"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{
+            "up":{"texture":"block/stone"},"down":{"texture":"block/stone"},"west":{"texture":"block/stone"},
+            "east":{"texture":"block/stone"},"south":{"texture":"block/stone"},"north":{"texture":"block/stone"}}}]}"#);
+        jar.finish().unwrap();
+        let tags = fastnbt::nbt!({
+            "DataVersion":4903, "size":[4,4,3], "palette":["minecraft:stone"],
+            "blocks":[{"state":0,"pos":[1,0,1]}, {"state":0,"pos":[2,0,1]}, {"state":0,"pos":[3,0,1]}],
+            "entities":[
+                {"pos":[1.5,1.0,1.5],"nbt":{"id":"minecraft:creeper"}},
+                {"pos":[3.5,0.5,2.03],"nbt":{"id":"minecraft:item_frame","Item":{"id":"minecraft:diamond"}}},
+                {"pos":[2.5,0.5,1.5],"nbt":{"id":"minecraft:armor_stand"}}
+            ]
+        });
+        let mesh =
+            preview_bytes(instance.path(), &fastnbt::to_bytes(&tags).unwrap(), "nbt").unwrap();
+        assert_eq!(mesh.entities[0].name.as_deref(), Some("苦力怕"));
+        assert!(!mesh.faces.is_empty());
+        for color in [0x00c900ff, 0x14ddf2ff] {
+            assert!(
+                mesh.entity_faces.iter().any(|face| mesh.textures.pixels
+                    [face.material as usize * TILE_PIXELS]
+                    == color)
+            );
+        }
     }
 
     #[test]

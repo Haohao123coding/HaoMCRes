@@ -53,6 +53,7 @@ type SchematicDetails = {
     description: string | null;
     dimensions: [number, number, number] | null;
     totalBlocks: number | null;
+    entityCount: number;
     regionCount: number | null;
     dataVersion: number | null;
     formatVersion: number | null;
@@ -483,6 +484,7 @@ function SchematicInfo({ instancePath, item, onRename, onSaved }: {
   const specificationFields = [
     ["尺寸（X × Y × Z）", metadata?.dimensions?.join(" × ")],
     ["方块数", metadata?.totalBlocks == null ? null : sizeFormat.format(metadata.totalBlocks)],
+    ["实体数", metadata?.entityCount == null ? null : sizeFormat.format(metadata.entityCount)],
     ["区域数", metadata?.regionCount],
     ["游戏数据版本", metadata?.dataVersion],
     ["投影格式版本", metadata?.formatVersion],

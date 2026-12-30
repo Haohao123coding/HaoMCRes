@@ -1,0 +1,78 @@
+.schematic-entities {
+  margin: 0 1rem 1rem;
+  font-size: 0.875rem;
+  container-type: inline-size;
+}
+
+.schematic-entities summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.schematic-entities .resource-preview-controls {
+  margin: 0.75rem 0;
+}
+
+.schematic-entities input[type="search"] {
+  flex: 1;
+  min-width: 0;
+  padding: 0.375rem 0.5rem;
+}
+
+.entity-rows {
+  overflow: auto;
+  max-height: 16rem;
+  overscroll-behavior: contain;
+}
+
+.entity-rows button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 0.25rem 1rem;
+  align-items: center;
+  text-align: start;
+  width: 100%;
+  padding: 0.625rem 0.5rem;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  border-top: 1px solid var(--divider-color);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.entity-rows button:hover {
+  background: color-mix(in srgb, currentColor 6%, Canvas);
+}
+
+.entity-rows button[aria-pressed="true"] {
+  background: color-mix(in srgb, Highlight 18%, Canvas);
+}
+
+.entity-rows button:focus-visible {
+  outline-offset: -2px;
+}
+
+.entity-rows small {
+  display: block;
+  margin-top: 0.2rem;
+  color: color-mix(in srgb, currentColor 72%, Canvas);
+  font-size: 0.8125rem;
+}
+
+.schematic-preview-viewport .entity-readout {
+  max-width: 92%;
+  color: #ffe19b;
+}
+
+@container (max-width: 29rem) {
+  .entity-rows button {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .entity-rows button span:last-child {
+    grid-area: 1 / 2 / 3;
+  }
+}

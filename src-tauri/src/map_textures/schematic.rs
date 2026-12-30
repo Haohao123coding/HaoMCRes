@@ -63,6 +63,19 @@ impl SchematicTextures {
         TextureArchive::open(path).map(Self)
     }
 
+    pub(crate) fn entity_tile(
+        &mut self,
+        path: &str,
+        [x, y, width, height]: [f64; 4],
+    ) -> Option<TextureTile> {
+        let texture = self.0.texture(path)?;
+        let tile = std::array::from_fn(|i| {
+            let [u, v] = tile_uv(i);
+            sample(texture, [x + width * u, y + height * v], 0xffffff, 1.)
+        });
+        tile.iter().any(|pixel| pixel & 255 != 0).then_some(tile)
+    }
+
     pub(crate) fn fluid_tile(&mut self, kind: FluidKind, variant: &str) -> Option<TextureTile> {
         let archive = &mut self.0;
         let (tint, alpha) = match kind {

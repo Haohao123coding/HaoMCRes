@@ -86,6 +86,7 @@ fn preview_copy_and_overwrite_multiregion_litematic() {
             "one":{"Position":{"x":0,"y":0,"z":0},"Size":{"x":-2,"y":1,"z":1},
                 "BlockStatePalette":[{"Name":"minecraft:air"},{"Name":"minecraft:chest"},{"Name":"minecraft:furnace"}],
                 "BlockStates":[L;9],"TileEntities":[{"x":0,"y":0,"z":0,"id":"chest"},{"x":1,"y":0,"z":0,"id":"furnace"}],
+                "Entities":[{"id":"minecraft:hopper_minecart","Pos":[-0.5,0.0,0.5]}],
                 "PendingBlockTicks":[{"x":0,"y":0,"z":0}]},
             "two":{"Position":{"x":2,"y":0,"z":0},"Size":{"x":2,"y":1,"z":1},
                 "BlockStatePalette":[{"Name":"minecraft:air"},{"Name":"minecraft:chest"}],"BlockStates":[L;5]}
@@ -126,6 +127,12 @@ fn preview_copy_and_overwrite_multiregion_litematic() {
         (3, 3, 1, 1)
     );
     assert!(result.preview.is_some(), "{:?}", result.preview_error);
+    let mesh = serde_json::to_value(&result.preview).unwrap();
+    assert_eq!(
+        mesh["entities"][0]["position"],
+        serde_json::json!([0.5, 0., 0.5])
+    );
+    assert_eq!(mesh["entities"].as_array().unwrap().len(), 1);
     assert!(
         run(Action::SaveAs {
             name: "../bad".into()
@@ -151,6 +158,10 @@ fn preview_copy_and_overwrite_multiregion_litematic() {
     assert_eq!(metadata["TotalBlocks"], nbt!(1));
     assert!(!metadata.contains_key("PreviewImageData"));
     assert_eq!(metadata["Author"], nbt!("测试"));
+    assert_eq!(
+        object(&regions["one"]).unwrap()["Entities"],
+        nbt!([{"id":"minecraft:hopper_minecart","Pos":[-0.5,0.0,0.5]}])
+    );
     assert_eq!(
         object(&regions["one"]).unwrap()["TileEntities"],
         nbt!([{"x":1,"y":0,"z":0,"id":"furnace"}])

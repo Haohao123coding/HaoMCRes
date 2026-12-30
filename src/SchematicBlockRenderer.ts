@@ -11,11 +11,27 @@ type ModelFace = {
 };
 type RenderFace = [...Vector, ...Vector, ...Vector, material: number, light: number, uvMapping: number, bend: number];
 
+export type SchematicEntity = {
+  id: string;
+  name: string | null;
+  customName: string | null;
+  item: string | null;
+  region: string | null;
+  position: Vector;
+  yaw: number;
+  pitch: number;
+  passenger: boolean;
+  modeled: boolean;
+};
+
 export type SchematicMesh = {
   dimensions: Vector;
   faces: Face[];
   halfFaces: Face[];
   modelFaces: ModelFace[];
+  entities: SchematicEntity[];
+  entityFaces: ModelFace[];
+  skippedEntities: number;
   hasMissingTextures: boolean;
   textures: { pixels: number[]; modes: number[] };
   textureSource: { version: string; fallback: boolean } | null;
@@ -163,15 +179,20 @@ export function createBlockRenderer(canvas: HTMLCanvasElement, mesh: SchematicMe
   for (const face of mesh.halfFaces) addFace(rectangle(face, 2));
   const [x, y, z] = mesh.dimensions;
   const extent: [number, number, number] = [x, y, z];
-  for (const { origin, u, v, material, light, bend = 0, uv } of mesh.modelFaces) {
-    addFace([...origin, ...u, ...v, material, light, uv ? uvMappings[uv] : 0, bend]);
+  function modelFace({ origin, u, v, material, light, bend = 0, uv }: ModelFace): RenderFace {
     for (const axis of [0, 1, 2] as const) {
       const farCorner = u[axis] + v[axis] + (axis === 1 ? bend : 0);
       const min = origin[axis] + Math.min(0, u[axis], v[axis], farCorner);
       const max = origin[axis] + Math.max(0, u[axis], v[axis], farCorner);
       extent[axis] = Math.max(extent[axis], mesh.dimensions[axis] - 2 * min, 2 * max - mesh.dimensions[axis]);
     }
+    return [...origin, ...u, ...v, material, light, uv ? uvMappings[uv] : 0, bend];
   }
+  for (const face of mesh.modelFaces) addFace(modelFace(face));
+  // Keep entity quads at the end of the opaque buffer. Hiding them only
+  // changes the instance count, without rebuilding the block mesh or atlas.
+  const blockCount = solid.length;
+  for (const face of mesh.entityFaces) solid.push(modelFace(face));
   const solidFaces = new Float32Array(solid.length * faceSize);
   solid.forEach((face, index) => solidFaces.set(face, index * faceSize));
   const translucentFaces = new Float32Array(translucent.length * faceSize);
@@ -201,12 +222,13 @@ export function createBlockRenderer(canvas: HTMLCanvasElement, mesh: SchematicMe
 
   return {
     extent,
-    draw(matrix: number[], offsetX: number, offsetY: number) {
+    draw(matrix: number[], offsetX: number, offsetY: number, showEntities: boolean) {
       gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.uniformMatrix3fv(projection, false, matrix);
       gl.uniform2f(offset, offsetX, offsetY);
-      if (solid.length > 0) drawFaces(gl, solidBuffer, solid.length);
+      const count = showEntities ? solid.length : blockCount;
+      if (count > 0) drawFaces(gl, solidBuffer, count);
       if (translucent.length === 0) return;
 
       for (const part of translucent) {

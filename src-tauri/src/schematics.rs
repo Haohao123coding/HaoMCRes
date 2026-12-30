@@ -11,6 +11,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
+mod entities;
 mod preview;
 pub(crate) mod replace;
 pub use preview::{SchematicPreview, read_schematic_preview};
@@ -33,6 +34,7 @@ struct SchematicMetadata {
     description: Option<String>,
     dimensions: Option<[i32; 3]>,
     total_blocks: Option<i64>,
+    entity_count: usize,
     region_count: Option<i32>,
     data_version: Option<i32>,
     format_version: Option<i32>,
@@ -41,6 +43,10 @@ struct SchematicMetadata {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Tags {
+    #[serde(default, alias = "entities")]
+    entities: entities::EntityList,
+    #[serde(default)]
+    regions: std::collections::BTreeMap<String, entities::EntityRegion>,
     metadata: Option<Metadata>,
     #[serde(rename = "author")]
     root_author: Option<String>,
@@ -65,11 +71,23 @@ struct Metadata {
     region_count: Option<i32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize)]
 struct Dimensions {
     x: i32,
     y: i32,
     z: i32,
+}
+
+impl Dimensions {
+    fn axes(self) -> [i64; 3] {
+        [self.x, self.y, self.z].map(i64::from)
+    }
+
+    fn region_start(self, size: Self) -> [i64; 3] {
+        let position = self.axes();
+        let size = size.axes();
+        std::array::from_fn(|axis| position[axis] + (size[axis] + 1).min(0))
+    }
 }
 
 #[derive(Deserialize)]
@@ -137,6 +155,7 @@ fn read_metadata(path: &Path) -> io::Result<SchematicMetadata> {
 }
 
 fn metadata_from_tags(tags: Tags) -> SchematicMetadata {
+    let entity_count = entities::count(&tags);
     let metadata = tags.metadata.unwrap_or_default();
     let dimensions = metadata
         .enclosing_size
@@ -156,6 +175,7 @@ fn metadata_from_tags(tags: Tags) -> SchematicMetadata {
         description: metadata.description,
         dimensions,
         total_blocks: metadata.total_blocks,
+        entity_count,
         region_count: metadata.region_count,
         data_version: tags.minecraft_data_version.or(tags.data_version),
         format_version: tags.version,
