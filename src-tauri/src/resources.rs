@@ -420,11 +420,7 @@ pub(crate) fn schematic_file(
     Ok((source, metadata))
 }
 
-pub fn rename_schematic(
-    instance_path: &Path,
-    relative_path: &str,
-    name: &str,
-) -> io::Result<ResourceFile> {
+pub(crate) fn schematic_name(name: &str) -> io::Result<&str> {
     let name = name.trim();
     if name.is_empty()
         || matches!(name, "." | "..")
@@ -438,6 +434,15 @@ pub fn rename_schematic(
         ));
     }
 
+    Ok(name)
+}
+
+pub fn rename_schematic(
+    instance_path: &Path,
+    relative_path: &str,
+    name: &str,
+) -> io::Result<ResourceFile> {
+    let name = schematic_name(name)?;
     let relative = Path::new(relative_path);
     let _guard = SCHEMATIC_EDIT_LOCK
         .lock()
@@ -478,10 +483,10 @@ pub enum ResourceKind {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceFile {
-    name: String,
-    relative_path: String,
-    size_bytes: u64,
-    disabled: bool,
+    pub(crate) name: String,
+    pub(crate) relative_path: String,
+    pub(crate) size_bytes: u64,
+    pub(crate) disabled: bool,
 }
 
 fn mod_is_disabled(name: &str) -> Option<bool> {

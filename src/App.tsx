@@ -10,7 +10,7 @@ import InlineTextEdit from "./InlineTextEdit";
 import ModIcon from "./ModIcon";
 import SaveMap from "./SaveMap";
 import SaveSelect from "./SaveSelect";
-import SchematicPreview from "./SchematicPreview";
+import SchematicEditor from "./SchematicEditor";
 
 type VersionInstance = {
   name: string;
@@ -27,7 +27,7 @@ const resourceLabels = {
   options: "选项",
 };
 type ResourceCategory = keyof typeof resourceLabels;
-type ResourceFile = { name: string; relativePath: string; sizeBytes: number; disabled: boolean };
+export type ResourceFile = { name: string; relativePath: string; sizeBytes: number; disabled: boolean };
 type SaveSummary = { name: string; worldName: string | null };
 type ResourcePack = { name: string; relativePath: string; sizeBytes: number | null };
 type Resource =
@@ -118,6 +118,7 @@ type SaveClientResources = {
 
 type SelectedResource = {
   item: Resource;
+  schematicRevision?: number;
   details?: SaveDetails | null;
 };
 
@@ -416,10 +417,11 @@ function ModToggle({ disabled, onToggle }: { disabled: boolean; onToggle: () => 
   );
 }
 
-function SchematicInfo({ instancePath, item, onRename }: {
+function SchematicInfo({ instancePath, item, onRename, onSaved }: {
   instancePath: string;
   item: ResourceFile;
   onRename: (name: string) => Promise<void>;
+  onSaved: (file: ResourceFile) => void;
 }) {
   const [details, setDetails] = useState<SchematicDetails | null>();
   const [saving, setSaving] = useState(false);
@@ -518,7 +520,8 @@ function SchematicInfo({ instancePath, item, onRename }: {
       </div>
       {details === undefined ? <p role="status">正在读取投影信息…</p> : null}
       {details === null ? <p role="alert">无法读取投影详情。</p> : null}
-      {details && <SchematicPreview instancePath={instancePath} relativePath={item.relativePath} />}
+      {details && <SchematicEditor key={details.modifiedAt} instancePath={instancePath} item={item}
+        disabled={saving} onBusy={setSaving} onSaved={onSaved} />}
     </>
   );
 }
@@ -756,13 +759,14 @@ function ResourcePackInfo({ instancePath, item }: { instancePath: string; item: 
   );
 }
 
-function ResourceInfo({ selection, instancePath, category, onEditSave, onRenameSchematic, onToggleMod, showDebugInfo }: {
+function ResourceInfo({ selection, instancePath, category, onEditSave, onRenameSchematic, onSchematicSaved, onToggleMod, showDebugInfo }: {
   selection: SelectedResource;
   instancePath: string;
   category: ResourceCategory;
   onEditSave: (edit: SaveEdit) => Promise<void>;
   showDebugInfo: boolean;
   onRenameSchematic?: (name: string) => Promise<void>;
+  onSchematicSaved: (file: ResourceFile) => void;
   onToggleMod?: () => Promise<void>;
 }) {
   const { item, details } = selection;
@@ -789,7 +793,13 @@ function ResourceInfo({ selection, instancePath, category, onEditSave, onRenameS
       );
     }
     if (onRenameSchematic) {
-      return <SchematicInfo instancePath={instancePath} item={item} onRename={onRenameSchematic} />;
+      return (
+        <>
+          {selection.schematicRevision && <p role="status">方块替换已保存至 {item.name}</p>}
+          <SchematicInfo key={selection.schematicRevision} instancePath={instancePath} item={item}
+            onRename={onRenameSchematic} onSaved={onSchematicSaved} />
+        </>
+      );
     }
     return <ModInfo instancePath={instancePath} item={item} onToggle={onToggleMod} />;
   }
@@ -990,6 +1000,18 @@ function App() {
       name,
     });
     updateResourceFile(item, updated);
+  }
+
+  function schematicSaved(file: ResourceFile) {
+    if (selection?.item.kind !== "file") return;
+    const original = selection.item;
+    const item: Resource = { ...file, kind: "file" };
+    setResources(current => current?.includes(original)
+      ? [...current.filter(entry => resourceKey(entry) !== item.relativePath), item].sort(compareResourceFiles)
+      : current);
+    setSelection(current => current?.item === original
+      ? { item, schematicRevision: (current.schematicRevision ?? 0) + 1 }
+      : current);
   }
 
   async function toggleMod() {
@@ -1212,6 +1234,7 @@ function App() {
                   onEditSave={editSave}
                   showDebugInfo={showDebugInfo}
                   onRenameSchematic={category === "schematics" ? renameSchematic : undefined}
+                  onSchematicSaved={schematicSaved}
                   onToggleMod={category === "mods" ? toggleMod : undefined}
                 />
               </>

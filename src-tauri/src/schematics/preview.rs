@@ -14,7 +14,7 @@ use std::{
     path::Path,
 };
 
-const MAX_CELLS: usize = 16 * 1024 * 1024;
+pub(super) const MAX_CELLS: usize = 16 * 1024 * 1024;
 const MAX_FACES: usize = 200_000;
 const MAX_TEXTURES: usize = 2048;
 const FALLBACK_BLOCK: u32 = 1;
@@ -278,8 +278,16 @@ pub fn read_schematic_preview(
     let (path, _) = schematic_file(instance_path, relative_path)?;
     let (bytes, _) = read_nbt(&path)?;
     let extension = extension(&path);
-    let grid = decode(&bytes, &extension)?;
-    let version = parse_tags(&bytes, &extension)
+    preview_bytes(instance_path, &bytes, &extension)
+}
+
+pub(super) fn preview_bytes(
+    instance_path: &Path,
+    bytes: &[u8],
+    extension: &str,
+) -> io::Result<SchematicPreview> {
+    let grid = decode(bytes, extension)?;
+    let version = parse_tags(bytes, extension)
         .ok()
         .and_then(|(tags, _)| metadata_from_tags(tags).data_version);
     let source = client_jar::schematic_clients(instance_path, version).find_map(|client| {
@@ -315,11 +323,11 @@ fn parse<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     fastnbt::from_bytes(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn invalid() -> io::Error {
+pub(super) fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "投影的方块数据无效。")
 }
 
-fn volume(size: [usize; 3]) -> io::Result<usize> {
+pub(super) fn volume(size: [usize; 3]) -> io::Result<usize> {
     if size.contains(&0) {
         return Err(invalid());
     }
@@ -329,7 +337,7 @@ fn volume(size: [usize; 3]) -> io::Result<usize> {
         .ok_or_else(|| io::Error::other("投影尺寸过大，无法预览。"))
 }
 
-fn is_solid(state: &str) -> bool {
+pub(super) fn is_solid(state: &str) -> bool {
     let name = state.split('[').next().unwrap_or_default();
     !matches!(
         name.strip_prefix("minecraft:").unwrap_or(name),
@@ -400,7 +408,7 @@ fn decode_sponge(sponge: Sponge) -> io::Result<BlockGrid> {
     Ok(grid)
 }
 
-fn read_palette_index(bytes: &mut impl Iterator<Item = u8>) -> io::Result<u32> {
+pub(super) fn read_palette_index(bytes: &mut impl Iterator<Item = u8>) -> io::Result<u32> {
     let mut index = 0;
     for shift in (0..=28).step_by(7) {
         let byte = bytes.next().ok_or_else(invalid)?;
@@ -461,6 +469,33 @@ fn decode_legacy(legacy: Legacy) -> io::Result<BlockGrid> {
     Ok(grid)
 }
 
+pub(super) fn palette_bits(len: usize) -> io::Result<usize> {
+    let max_index = len.checked_sub(1).ok_or_else(invalid)?;
+    Ok((usize::BITS - max_index.leading_zeros()).max(2) as usize)
+}
+
+pub(super) fn packed_indices(
+    words: &[i64],
+    count: usize,
+    len: usize,
+) -> io::Result<impl Iterator<Item = usize> + '_> {
+    let bits = palette_bits(len)?;
+    if words.len() != (count * bits).div_ceil(64) {
+        return Err(invalid());
+    }
+    let mask = (1u64 << bits) - 1;
+    Ok((0..count).map(move |index| {
+        let start_bit = index * bits;
+        let word = start_bit / 64;
+        let shift = start_bit % 64;
+        let mut entry = words[word] as u64 >> shift;
+        if shift + bits > 64 {
+            entry |= (words[word + 1] as u64) << (64 - shift);
+        }
+        (entry & mask) as usize
+    }))
+}
+
 fn decode_litematic(litematic: Litematic) -> io::Result<BlockGrid> {
     let mut min = [i64::MAX; 3];
     let mut max = [i64::MIN; 3];
@@ -498,22 +533,10 @@ fn decode_litematic(litematic: Litematic) -> io::Result<BlockGrid> {
             .into_iter()
             .map(|state| grid.register(state))
             .collect();
-        let max_index = palette.len().checked_sub(1).ok_or_else(invalid)?;
-        let bits = (usize::BITS - max_index.leading_zeros()).max(2) as usize;
-        let mask = (1u64 << bits) - 1;
-        let words = &region.block_states;
-        if words.len() != (count * bits).div_ceil(64) {
-            return Err(invalid());
-        }
-        for index in 0..count {
-            let start_bit = index * bits;
-            let word = start_bit / 64;
-            let shift = start_bit % 64;
-            let mut entry = words[word] as u64 >> shift;
-            if shift + bits > 64 {
-                entry |= (words[word + 1] as u64) << (64 - shift);
-            }
-            let state = *palette.get((entry & mask) as usize).ok_or_else(invalid)?;
+        for (index, entry) in
+            packed_indices(&region.block_states, count, palette.len())?.enumerate()
+        {
+            let state = *palette.get(entry).ok_or_else(invalid)?;
             if state != 0 {
                 grid.insert(
                     [

@@ -194,6 +194,44 @@ async fn read_schematic_preview(
 }
 
 #[tauri::command]
+async fn schematic_block_catalog(
+    instance_path: String,
+    relative_path: String,
+) -> Result<schematics::replace::Catalog, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        schematics::replace::catalog(
+            std::path::Path::new(&instance_path),
+            std::path::Path::new(&relative_path),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn replace_schematic_blocks(
+    instance_path: String,
+    relative_path: String,
+    revision: String,
+    rule: schematics::replace::Rule,
+    operation: schematics::replace::Action,
+) -> Result<schematics::replace::ResultInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        schematics::replace::replace(
+            std::path::Path::new(&instance_path),
+            std::path::Path::new(&relative_path),
+            &revision,
+            rule,
+            operation,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn set_schematic_author(
     instance_path: String,
     relative_path: String,
@@ -365,6 +403,8 @@ pub fn run() {
             set_schematic_author,
             read_schematic_details,
             read_schematic_preview,
+            schematic_block_catalog,
+            replace_schematic_blocks,
             read_save_details,
             read_save_client_resources,
             predict_biomes,

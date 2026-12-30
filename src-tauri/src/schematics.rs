@@ -12,6 +12,7 @@ use std::{
 };
 
 mod preview;
+pub(crate) mod replace;
 pub use preview::{SchematicPreview, read_schematic_preview};
 
 const MAX_NBT_BYTES: u64 = 64 * 1024 * 1024;
@@ -246,16 +247,7 @@ pub fn set_schematic_author(
 
     check_nbt_size(updated.len())?;
     let (updated_tags, _) = parse_tags(&updated, &extension)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(path.with_file_name(""))?;
-    if compressed {
-        let mut writer = GzEncoder::new(temporary.as_file_mut(), Compression::default());
-        writer.write_all(&updated)?;
-        writer.finish()?;
-    } else {
-        temporary.write_all(&updated)?;
-    }
-    temporary.as_file().set_permissions(file.permissions())?;
-    temporary.as_file().sync_all()?;
+    let temporary = prepare_file(&path, &file, &updated, compressed)?;
     let details = schematic_details(
         &temporary.as_file().metadata()?,
         Some(metadata_from_tags(updated_tags)),
@@ -267,6 +259,25 @@ pub fn set_schematic_author(
     }
     temporary.persist(&path).map_err(|error| error.error)?;
     Ok(details)
+}
+
+fn prepare_file(
+    path: &Path,
+    file: &FileMetadata,
+    updated: &[u8],
+    compressed: bool,
+) -> io::Result<tempfile::NamedTempFile> {
+    let mut temporary = tempfile::NamedTempFile::new_in(path.with_file_name(""))?;
+    if compressed {
+        let mut writer = GzEncoder::new(temporary.as_file_mut(), Compression::default());
+        writer.write_all(updated)?;
+        writer.finish()?;
+    } else {
+        temporary.write_all(updated)?;
+    }
+    temporary.as_file().set_permissions(file.permissions())?;
+    temporary.as_file().sync_all()?;
+    Ok(temporary)
 }
 
 #[cfg(test)]

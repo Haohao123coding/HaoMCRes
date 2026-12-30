@@ -339,6 +339,15 @@ pub fn biome_names(
     client_jar: &Path,
     version: Option<&str>,
 ) -> HashMap<String, String> {
+    language_entries(instance, client_jar, version, "biome.")
+}
+
+pub(crate) fn language_entries(
+    instance: &Path,
+    client_jar: &Path,
+    version: Option<&str>,
+    prefix: &str,
+) -> HashMap<String, String> {
     let mut archive = File::open(client_jar)
         .ok()
         .and_then(|file| ZipArchive::new(file).ok());
@@ -354,7 +363,7 @@ pub fn biome_names(
         .or_else(|| language_from_assets(instance, client_jar, jar_id.as_deref().or(version)))
         .unwrap_or_default()
         .into_iter()
-        .filter(|(key, _)| key.starts_with("biome."))
+        .filter(|(key, _)| key.starts_with(prefix))
         .collect()
 }
 

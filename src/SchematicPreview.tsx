@@ -106,10 +106,23 @@ function drawAxes(context: CanvasRenderingContext2D, { width, height }: Size, pr
   }
 }
 
-export default function SchematicPreview({ instancePath, relativePath }: { instancePath: string; relativePath: string }) {
+export default function SchematicPreview({ instancePath, relativePath, replacement }: {
+  instancePath: string;
+  relativePath: string;
+  replacement?: SchematicMesh;
+}) {
   const [started, setStarted] = useState(false);
   const [preview, setPreview] = useState<SchematicMesh>();
   const [error, setError] = useState("");
+  const [original, setOriginal] = useState(false);
+  const panel = useRef<HTMLDetailsElement>(null);
+
+  useEffect(() => {
+    if (!replacement || !panel.current) return;
+    setOriginal(false);
+    panel.current.open = true;
+    panel.current.scrollIntoView({ block: "nearest" });
+  }, [replacement]);
 
   useEffect(() => {
     if (!started) return;
@@ -123,13 +136,21 @@ export default function SchematicPreview({ instancePath, relativePath }: { insta
     return () => { active = false; };
   }, [started, instancePath, relativePath]);
 
+  const visible = replacement && !original ? replacement : preview;
   return (
-    <details className="resource-preview" onToggle={(event) => {
+    <details ref={panel} className="resource-preview" onToggle={(event) => {
       if (event.currentTarget.open) setStarted(true);
     }}>
       <summary>投影预览</summary>
-      {error ? <p className="resource-preview-controls" role="alert">{error}</p>
-        : preview ? <SchematicViewport preview={preview} />
+      {replacement && (
+        <div className="resource-preview-controls">
+          <button type="button" aria-pressed={original} disabled={!preview} onClick={() => setOriginal(true)}>原始投影</button>
+          <button type="button" aria-pressed={!original} onClick={() => setOriginal(false)}>替换后</button>
+          <span>预览中，尚未保存</span>
+        </div>
+      )}
+      {visible ? <SchematicViewport preview={visible} />
+        : error ? <p className="resource-preview-controls" role="alert">{error}</p>
         : <p className="resource-preview-controls" role="status">正在读取投影方块…</p>}
     </details>
   );
@@ -291,7 +312,7 @@ function SchematicViewport({ preview }: { preview: SchematicMesh }) {
         onContextMenu={(event) => event.preventDefault()}
         onKeyDown={changeViewWithKeyboard}
       >
-        <canvas ref={blockCanvas} className="schematic-preview-canvas" aria-hidden="true" />
+        <canvas ref={blockCanvas} className="schematic-preview-canvas" aria-hidden="true" hidden={!hasFaces || renderError} />
         <canvas ref={axisCanvas} className="schematic-preview-canvas" aria-hidden="true" />
         <div className="resource-preview-readout"><span>X {dimensions[0]} × Y {dimensions[1]} × Z {dimensions[2]} 方块</span></div>
       </div>
