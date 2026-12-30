@@ -14,6 +14,19 @@ export type MapChunkSurface = {
 export type MapChunkResult = MapChunkSurface | null | "error";
 type MapChunkResponse = { Ok: MapChunkSurface | null } | { Err: string };
 export const chunkSide = 16;
+export const predictionSamples = 64;
+type Prediction = { seed: string; version: string; y: number | null; scale: number };
+type PredictionResponse = { palette: string[]; tiles: number[][] };
+
+async function predictTiles(prediction: Prediction, dimension: string, tiles: number[][]): Promise<MapChunkResponse[]> {
+  const result = await invoke<PredictionResponse>("predict_biomes", { ...prediction, dimension, tiles });
+  return result.tiles.map(tile => ({
+    Ok: {
+      biomes: tile.map(index => result.palette[index]),
+      slimeChunk: null, colors: [], surfaceHeights: [], northHeightDeltas: [], northwestHeightDeltas: [],
+    },
+  }));
+}
 
 const concurrentBatches = 3;
 const detailedCacheLimit = 2048;
@@ -54,10 +67,13 @@ export function useMapChunks(
   visible: MapChunk[],
   clientJarPath: string | null | undefined,
   biomeY: number | null,
+  prediction: Prediction | null,
 ) {
   // Keep the surface cache when viewing a slice, but only retain one fixed Y.
   const surfaceScope = useMemo(createChunkScope, [instancePath, saveFolder, dimension, clientJarPath]);
-  const scope = useMemo(() => biomeY === null ? surfaceScope : createChunkScope(), [surfaceScope, biomeY]);
+  const sliceScope = useMemo(() => biomeY === null ? surfaceScope : createChunkScope(), [surfaceScope, biomeY]);
+  const predictionScope = useMemo(createChunkScope, [prediction, dimension]);
+  const scope = prediction ? predictionScope : sliceScope;
   const inFlight = useRef(new Set<Promise<void>>());
   const [snapshot, setSnapshot] = useState<{ scope: ChunkScope; chunks: ReadonlyMap<string, MapChunkResult> }>();
 
@@ -70,7 +86,7 @@ export function useMapChunks(
       unavailable.clear();
       return;
     }
-    if (clientJarPath === undefined) return;
+    if (!prediction && clientJarPath === undefined) return;
 
     let active = true;
     const timer = window.setTimeout(async () => {
@@ -87,12 +103,12 @@ export function useMapChunks(
         !cache.has(key) && !pending.has(key) && !unavailable.has(key)
         && (!useOverview || (!detailed.cache.has(key) && !detailed.pending.has(key)))
       );
-      const batchSize = sampleStep === 1 ? 16 : 48;
+      const batchSize = prediction ? 4 : sampleStep === 1 ? 16 : 48;
       let next = 0;
 
       function publish() {
         retainRecentChunks(detailed.cache, visibleKeys, detailedCacheLimit);
-        retainRecentChunks(overview.cache, visibleKeys, overviewCacheLimit);
+        retainRecentChunks(overview.cache, visibleKeys, prediction ? 256 : overviewCacheLimit);
         retainRecentChunks(unavailable, visibleKeys, overviewCacheLimit);
         const chunks = new Map<string, MapChunkResult>(unavailable);
         for (const [key, surface] of overview.cache) chunks.set(key, surface);
@@ -102,15 +118,17 @@ export function useMapChunks(
 
       function loadBatch(batch: MapChunk[]) {
         for (const tile of batch) pending.add(tile.key);
-        const request = invoke<MapChunkResponse[]>("read_map_surfaces", {
+        const chunks = batch.map(({ x, z }) => [x, z]);
+        const load = prediction ? predictTiles(prediction, dimension, chunks) : invoke<MapChunkResponse[]>("read_map_surfaces", {
           instancePath,
           saveFolder,
           dimension,
-          chunks: batch.map(({ x, z }) => [x, z]),
+          chunks,
           sampleStep,
           biomeY,
           clientJarPath: biomeY === null ? clientJarPath : null,
-        }).then((results) => {
+        });
+        const request = load.then((results) => {
           batch.forEach(({ key }, index) => {
             const result = results[index];
             const surface = result && "Ok" in result ? result.Ok : "error";
@@ -146,7 +164,7 @@ export function useMapChunks(
       active = false;
       window.clearTimeout(timer);
     };
-  }, [scope, instancePath, saveFolder, dimension, sampleStep, open, visible, clientJarPath, biomeY]);
+  }, [scope, instancePath, saveFolder, dimension, sampleStep, open, visible, clientJarPath, biomeY, prediction]);
 
   return snapshot?.scope === scope ? snapshot.chunks : emptyChunks;
 }

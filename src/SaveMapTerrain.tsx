@@ -1,8 +1,8 @@
 import { useLayoutEffect, useMemo, useRef } from "react";
 import { biomeColor } from "./mapBiomeColors";
-import { chunkSide, type MapChunkResult, type MapChunkSurface } from "./useMapChunks";
+import { type MapChunkResult, type MapChunkSurface } from "./useMapChunks";
 
-export type MapDisplayMode = "blocks" | "height" | "biomes";
+export type MapDisplayMode = "blocks" | "height" | "biomes" | "prediction";
 export type HeightRange = { min: number; max: number };
 export type TerrainSlopeMode = 0 | 1 | 2;
 
@@ -31,7 +31,7 @@ function terrainBrightness(north: number, northwest?: number) {
 }
 
 function tileImage(surface: MapChunkSurface, displayMode: MapDisplayMode, heightRange: HeightRange, slopeMode: TerrainSlopeMode) {
-  const samples = displayMode === "biomes" ? surface.biomes
+  const samples = displayMode === "biomes" || displayMode === "prediction" ? surface.biomes
     : displayMode === "height" ? surface.surfaceHeights : surface.colors;
   const waterLayer = displayMode === "blocks" ? surface.water : undefined;
   if (!waterLayer && samples.every((sample) => sample === null)) return null;
@@ -109,11 +109,12 @@ type TerrainBuffer = {
 };
 
 export default function SaveMapTerrain({
-  width, height, blockSize, worldX, worldZ, chunks, displayMode, heightRange, showSlimeChunks, slopeMode,
+  width, height, blockSize, tileSide, worldX, worldZ, chunks, displayMode, heightRange, showSlimeChunks, slopeMode,
 }: {
   width: number;
   height: number;
   blockSize: number;
+  tileSide: number;
   worldX: number;
   worldZ: number;
   chunks: ReadonlyMap<string, MapChunkResult>;
@@ -135,7 +136,7 @@ export default function SaveMapTerrain({
 
     // Anchor tile edges in device pixels so adjacent tiles always meet at fractional zoom.
     const scale = blockSize * pixelRatio;
-    const tileSize = chunkSide * scale;
+    const tileSize = tileSide * scale;
     const viewLeft = Math.round(worldX * scale - target.width / 2);
     const viewTop = Math.round(worldZ * scale - target.height / 2);
     const padding = Math.ceil(64 * pixelRatio);
@@ -224,7 +225,7 @@ export default function SaveMapTerrain({
     buffer.viewLeft = viewLeft;
     buffer.viewTop = viewTop;
     buffer.chunks = chunks;
-  }, [width, height, pixelRatio, blockSize, worldX, worldZ, chunks, displayMode, heightRange, showSlimeChunks, slopeMode, images]);
+  }, [width, height, pixelRatio, blockSize, tileSide, worldX, worldZ, chunks, displayMode, heightRange, showSlimeChunks, slopeMode, images]);
 
   return (
     <canvas

@@ -609,6 +609,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cubiomes_rs"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "502ec0d099cc7fc055a7a73b0f01a315f09abb642b5130a379d3e9b2e9278a28"
+dependencies = [
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1360,6 +1369,7 @@ name = "haomcres"
 version = "1.0.0"
 dependencies = [
  "cesu8",
+ "cubiomes_rs",
  "fastnbt",
  "flate2",
  "png",

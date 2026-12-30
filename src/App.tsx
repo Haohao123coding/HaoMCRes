@@ -30,9 +30,11 @@ type ResourceFile = { name: string; relativePath: string; sizeBytes: number; dis
 type SaveSummary = { name: string; worldName: string | null };
 type ResourcePack = { name: string; relativePath: string; sizeBytes: number | null };
 type Resource =
+  | { kind: "prediction"; name: string }
   | (SaveSummary & { kind: "save" })
   | (ResourceFile & { kind: "file" })
   | (ResourcePack & { kind: "pack" });
+const seedPrediction: Resource = { kind: "prediction", name: "种子预测" };
 type ResourcePackDetails = {
   name: string | null;
   description: string | null;
@@ -147,7 +149,7 @@ const dateTimeFormat = new Intl.DateTimeFormat("zh-CN", {
 const sizeFormat = new Intl.NumberFormat("zh-CN");
 
 function resourceKey(resource: Resource) {
-  return resource.kind === "save" ? resource.name : resource.relativePath;
+  return "relativePath" in resource ? resource.relativePath : `${resource.kind}:${resource.name}`;
 }
 
 function compareResourceFiles(left: Resource, right: Resource) {
@@ -376,6 +378,8 @@ function SaveInfo({ details, folder, instancePath, onEdit, showDebugInfo }: {
         spawnDimension={details.spawn.dimension}
         instancePath={instancePath}
         saveFolder={folder}
+        seed={details.seed}
+        version={details.version}
         biomeNames={clientResources?.biomeNames}
         clientJarPath={clientResources?.clientJarPath}
         open={mapOpen}
@@ -761,6 +765,9 @@ function ResourceInfo({ selection, instancePath, category, onEditSave, onRenameS
   onToggleMod?: () => Promise<void>;
 }) {
   const { item, details } = selection;
+  if (item.kind === "prediction") {
+    return <SaveMap instancePath={instancePath} open />;
+  }
   if (item.kind === "pack") {
     return <ResourcePackInfo instancePath={instancePath} item={item} />;
   }
@@ -814,6 +821,8 @@ function App() {
   const resizeOffset = useRef(0);
   const resourceLabel = resourceLabels[category];
   const instancePath = versionFolder ?? gameFolder?.path;
+  const predicting = selection?.item === seedPrediction;
+  const listItems = category === "saves" ? [seedPrediction, ...(resources ?? [])] : resources;
 
   useEffect(() => {
     if (!gameFolder) {
@@ -1096,9 +1105,7 @@ function App() {
 
           <div className="panel-scroll" key={JSON.stringify([instancePath, category])}>
             {error && <p role="alert">{error}</p>}
-            {!instancePath ? (
-              <p>请先选择游戏文件夹。</p>
-            ) : category === "options" ? (
+            {category === "options" && instancePath ? (
               <ul>
                 <FieldOfViewOption options={gameOptions} saving={savingGameOption} onChange={editGameOption} />
                 {gameOptionCategories.map(({ id, label }) => (
@@ -1109,26 +1116,20 @@ function App() {
                   </li>
                 ))}
               </ul>
-            ) : resources === undefined ? (
-              <p role="status">正在读取{resourceLabel}…</p>
-            ) : resources === null ? (
-              <p role="alert">无法读取{resourceLabel}目录。</p>
-            ) : resources.length === 0 ? (
-              <p>该游戏文件夹中没有{resourceLabel}。</p>
-            ) : (
+            ) : listItems?.length ? (
               <ul>
-                {resources.map((item) => (
+                {listItems.map((item) => (
                   <li key={resourceKey(item)}>
                     <button
                       type="button"
                       aria-pressed={selection?.item === item}
                       className={item.kind === "file" && item.disabled ? "mod-disabled" : undefined}
-                      title={item.kind !== "save" && category !== "backups" && category !== "crash-reports"
+                      title={"relativePath" in item && category !== "backups" && category !== "crash-reports"
                         ? item.relativePath
                         : undefined}
-                      onClick={() => selectResource(instancePath, item)}
+                      onClick={() => selectResource(instancePath ?? "", item)}
                     >
-                      {category === "mods" && item.kind === "file" ? (
+                      {category === "mods" && item.kind === "file" && instancePath ? (
                         <span className="mod-title">
                           <ModIcon instancePath={instancePath} mod={item} />
                           <span>
@@ -1144,7 +1145,14 @@ function App() {
                   </li>
                 ))}
               </ul>
-            )}
+            ) : null}
+            {!instancePath ? (
+              <p>{category === "saves" ? "选择游戏文件夹可查看已有存档。" : "请先选择游戏文件夹。"}</p>
+            ) : category === "options" ? null : resources === undefined ? (
+              <p role="status">正在读取{resourceLabel}…</p>
+            ) : resources === null ? (
+              <p role="alert">无法读取{resourceLabel}目录。</p>
+            ) : resources.length === 0 && <p>该游戏文件夹中没有{resourceLabel}。</p>}
           </div>
         </section>
 
@@ -1167,11 +1175,11 @@ function App() {
         <section className="save-details" aria-labelledby="save-details-heading">
           <div className="save-details-header">
             <h2 id="save-details-heading">
-              {category === "options"
+              {predicting ? "种子预测" : category === "options"
                 ? (gameOptionCategories.find(({ id }) => id === optionCategory)?.label ?? resourceLabel)
                 : `${resourceLabel}信息`}
             </h2>
-            {category === "saves" && (
+            {category === "saves" && !predicting && (
               <button
                 type="button"
                 className="debug-toggle"
@@ -1194,7 +1202,7 @@ function App() {
               )
             ) : selection ? (
               <>
-                {category === "saves" && <p className="save-folder">{selection.item.name}</p>}
+                {category === "saves" && !predicting && <p className="save-folder">{selection.item.name}</p>}
                 <ResourceInfo
                   selection={selection}
                   instancePath={instancePath ?? ""}

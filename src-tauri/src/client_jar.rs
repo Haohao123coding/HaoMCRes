@@ -222,8 +222,27 @@ fn release_number(version: &str) -> Option<Vec<u32>> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LauncherVersion {
+    inherits_from: Option<String>,
+    id: Option<String>,
     asset_index: Option<AssetIndexRef>,
     assets: Option<String>,
+}
+
+pub fn instance_version(instance: &Path) -> Option<String> {
+    let name = instance.file_name()?.to_str()?;
+    if let Some(mut jar) = client_archive(&instance.join(format!("{name}.jar")))
+        && let Ok(file) = jar.by_name("version.json")
+        && let Some(metadata) = read_json::<JarVersion>(file)
+        && let Some(version) = metadata.id.or(metadata.name)
+    {
+        return Some(version);
+    }
+    let launcher = File::open(instance.join(format!("{name}.json")))
+        .ok()
+        .and_then(read_json::<LauncherVersion>);
+    launcher
+        .and_then(|v| v.inherits_from.or(v.id))
+        .or_else(|| Some(name.to_owned()))
 }
 
 #[derive(Deserialize)]
@@ -425,6 +444,19 @@ mod tests {
                 .version,
             "1.21"
         );
+    }
+
+    #[test]
+    fn detects_inherited_seed_map_version() {
+        let root = tempfile::tempdir().unwrap();
+        let instance = root.path().join("custom");
+        fs::create_dir(&instance).unwrap();
+        fs::write(
+            instance.join("custom.json"),
+            r#"{"id":"custom","inheritsFrom":"1.21.8"}"#,
+        )
+        .unwrap();
+        assert_eq!(instance_version(&instance).as_deref(), Some("1.21.8"));
     }
 
     #[test]

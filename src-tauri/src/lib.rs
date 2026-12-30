@@ -10,6 +10,7 @@ mod packs;
 mod resources;
 mod saves;
 mod schematics;
+mod seed_map;
 
 #[tauri::command]
 async fn list_version_instances(
@@ -255,6 +256,31 @@ async fn read_save_client_resources(
 }
 
 #[tauri::command]
+async fn predict_biomes(
+    seed: String,
+    version: String,
+    dimension: String,
+    y: Option<i32>,
+    scale: i32,
+    tiles: Vec<[i32; 2]>,
+) -> Result<seed_map::Prediction, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        seed_map::predict(&seed, &version, &dimension, y, scale, &tiles)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn seed_map_version(instance_path: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        client_jar::instance_version(std::path::Path::new(&instance_path))
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn list_map_dimensions(
     instance_path: String,
     save_folder: String,
@@ -341,6 +367,8 @@ pub fn run() {
             read_schematic_preview,
             read_save_details,
             read_save_client_resources,
+            predict_biomes,
+            seed_map_version,
             list_map_dimensions,
             read_map_surfaces,
             edit_save
