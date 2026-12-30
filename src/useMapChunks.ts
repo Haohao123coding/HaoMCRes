@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 export type MapChunk = { x: number; z: number; key: string };
 export type MapChunkSurface = {
+  slimeChunk: boolean | null;
   biomes: (string | null)[];
   colors: (number | null)[];
   surfaceHeights: (number | null)[];

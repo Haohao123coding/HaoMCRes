@@ -1,7 +1,22 @@
 import { useLayoutEffect, useMemo, useRef } from "react";
+import { biomeColor } from "./mapBiomeColors";
 import { chunkSide, type MapChunkResult, type MapChunkSurface } from "./useMapChunks";
 
+export type MapDisplayMode = "blocks" | "height" | "biomes";
+export type HeightRange = { min: number; max: number };
 export type TerrainSlopeMode = 0 | 1 | 2;
+
+const heightColorSteps = 1024;
+// Sweep the hue from red (0°) to violet (270°) once for all tiles.
+const heightColors = Array.from({ length: heightColorSteps + 1 }, (_, step) => {
+  const hue = 270 * step / heightColorSteps;
+  const rising = 255 * (hue % 60) / 60;
+  if (hue < 60) return [255, rising, 0];
+  if (hue < 120) return [255 - rising, 255, 0];
+  if (hue < 180) return [0, 255, rising];
+  if (hue < 240) return [0, 255 - rising, 255];
+  return [rising, 0, 255];
+});
 
 function terrainBrightness(north: number, northwest?: number) {
   // Xaero's slope lighting with neutral white scene light for the offline map.
@@ -15,26 +30,48 @@ function terrainBrightness(north: number, northwest?: number) {
   return ambient + (Math.ceil(light * 10) / 10) * direct * 0.88388;
 }
 
-function tileImage(surface: MapChunkSurface, slopeMode: TerrainSlopeMode) {
-  if (!surface.water && surface.colors.every((color) => color === null)) return null;
-  const sampleSide = Math.sqrt(surface.colors.length);
+function tileImage(surface: MapChunkSurface, displayMode: MapDisplayMode, heightRange: HeightRange, slopeMode: TerrainSlopeMode) {
+  const samples = displayMode === "biomes" ? surface.biomes
+    : displayMode === "height" ? surface.surfaceHeights : surface.colors;
+  const waterLayer = displayMode === "blocks" ? surface.water : undefined;
+  if (!waterLayer && samples.every((sample) => sample === null)) return null;
+  const sampleSide = Math.sqrt(samples.length);
   const image = document.createElement("canvas");
   image.width = image.height = sampleSide;
   const tileContext = image.getContext("2d");
   if (!tileContext) return null;
   const pixels = tileContext.createImageData(sampleSide, sampleSide);
-  surface.colors.forEach((color, column) => {
-    const water = surface.water?.[column];
-    if (color === null && !water) return;
+  samples.forEach((sample, column) => {
+    const water = waterLayer?.[column];
+    if (sample === null && !water) return;
     const offset = column * 4;
     const brightness = slopeMode === 0 ? 1 : terrainBrightness(
       surface.northHeightDeltas[column],
       slopeMode === 2 ? surface.northwestHeightDeltas[column] : undefined,
     );
-    const transmission = water && color !== null ? 0.84 ** (water.depth - 1) : 0;
+    pixels.data[offset + 3] = 255;
+    if (typeof sample === "string") {
+      const color = biomeColor(sample);
+      pixels.data[offset] = (color >> 16) * brightness;
+      pixels.data[offset + 1] = ((color >> 8) & 0xff) * brightness;
+      pixels.data[offset + 2] = (color & 0xff) * brightness;
+      return;
+    }
+    if (displayMode === "height" && sample !== null) {
+      const fraction = (sample - heightRange.min) / (heightRange.max - heightRange.min);
+      const rgb = heightColors[Math.round(Math.max(0, Math.min(1, fraction)) * heightColorSteps)];
+      // Keep the hue stable when slope lighting would clip a saturated channel.
+      const shade = Math.min(1, brightness);
+      for (let channel = 0; channel < 3; channel++) {
+        pixels.data[offset + channel] = rgb[channel] * shade;
+      }
+      return;
+    }
+
+    const transmission = water && sample !== null ? 0.84 ** (water.depth - 1) : 0;
     const groundWeight = water ? 0.42 * transmission : 1;
     const waterBrightness = 0.58 + 0.24 * transmission;
-    const groundColor = color ?? 0;
+    const groundColor = sample ?? 0;
     const waterColor = water?.color ?? 0;
     const plant = water?.plant;
     const plantWeight = plant ? 0.45 * 0.96 ** (plant.depth - 1) : 0;
@@ -53,7 +90,6 @@ function tileImage(surface: MapChunkSurface, slopeMode: TerrainSlopeMode) {
       const filteredPlant = litPlant * (0.5 + tint / 510);
       pixels.data[offset + channel] = surfaceColor * (1 - plantWeight) + filteredPlant * plantWeight;
     }
-    pixels.data[offset + 3] = 255;
   });
   tileContext.putImageData(pixels, 0, 0);
   return image;
@@ -64,24 +100,30 @@ type TerrainBuffer = {
   left: number;
   top: number;
   scale: number;
-  slopeMode: TerrainSlopeMode;
+  images: WeakMap<MapChunkSurface, HTMLCanvasElement | null>;
+  showSlimeChunks: boolean;
   painted: Map<string, MapChunkSurface>;
   chunks: ReadonlyMap<string, MapChunkResult>;
   viewLeft: number;
   viewTop: number;
 };
 
-export default function SaveMapTerrain({ width, height, blockSize, worldX, worldZ, chunks, slopeMode }: {
+export default function SaveMapTerrain({
+  width, height, blockSize, worldX, worldZ, chunks, displayMode, heightRange, showSlimeChunks, slopeMode,
+}: {
   width: number;
   height: number;
   blockSize: number;
   worldX: number;
   worldZ: number;
   chunks: ReadonlyMap<string, MapChunkResult>;
+  displayMode: MapDisplayMode;
+  heightRange: HeightRange;
+  showSlimeChunks: boolean;
   slopeMode: TerrainSlopeMode;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
-  const images = useMemo(() => new WeakMap<MapChunkSurface, HTMLCanvasElement | null>(), [slopeMode]);
+  const images = useMemo<TerrainBuffer["images"]>(() => new WeakMap(), [displayMode, heightRange, slopeMode]);
   const pixelRatio = window.devicePixelRatio;
 
   const bufferRef = useRef<TerrainBuffer | null>(null);
@@ -100,7 +142,8 @@ export default function SaveMapTerrain({ width, height, blockSize, worldX, world
     const bufferWidth = target.width + 2 * padding;
     const bufferHeight = target.height + 2 * padding;
     const previous = bufferRef.current;
-    const compatible = previous && previous.scale === scale && previous.slopeMode === slopeMode
+    const compatible = previous && previous.scale === scale && previous.images === images
+      && previous.showSlimeChunks === showSlimeChunks
       && previous.image.width === bufferWidth && previous.image.height === bufferHeight;
     const fits = compatible && viewLeft >= previous.left && viewTop >= previous.top
       && viewLeft + target.width <= previous.left + bufferWidth
@@ -111,7 +154,7 @@ export default function SaveMapTerrain({ width, height, blockSize, worldX, world
       image.width = bufferWidth;
       image.height = bufferHeight;
       buffer = {
-        image, left: viewLeft - padding, top: viewTop - padding, scale, slopeMode,
+        image, left: viewLeft - padding, top: viewTop - padding, scale, images, showSlimeChunks,
         painted: new Map(), chunks, viewLeft, viewTop,
       };
       if (compatible) {
@@ -124,6 +167,12 @@ export default function SaveMapTerrain({ width, height, blockSize, worldX, world
       const layer = buffer.image.getContext("2d");
       if (!layer) return;
       layer.imageSmoothingEnabled = false;
+      const border = scale; // One block in device pixels.
+      if (showSlimeChunks) {
+        layer.fillStyle = "rgba(64, 255, 64, 0.38)";
+        layer.strokeStyle = "rgba(0, 95, 30, 0.5)";
+        layer.lineWidth = border;
+      }
       const oldPaint = compatible ? previous.painted : undefined;
       for (let z = Math.floor(buffer.top / tileSize); z < Math.ceil((buffer.top + bufferHeight) / tileSize); z++) {
         for (let x = Math.floor(buffer.left / tileSize); x < Math.ceil((buffer.left + bufferWidth) / tileSize); x++) {
@@ -149,9 +198,14 @@ export default function SaveMapTerrain({ width, height, blockSize, worldX, world
           const h = bottom - top;
           layer.clearRect(dx, dy, w, h);
           if (surface) {
-            if (!images.has(surface)) images.set(surface, tileImage(surface, slopeMode));
+            if (!images.has(surface)) images.set(surface, tileImage(surface, displayMode, heightRange, slopeMode));
             const image = images.get(surface);
             if (image) layer.drawImage(image, dx, dy, w, h);
+            if (showSlimeChunks && surface.slimeChunk) {
+              // Keep the fill out of the border so the two opacities don't stack.
+              layer.fillRect(dx + border, dy + border, w - 2 * border, h - 2 * border);
+              layer.strokeRect(dx + border / 2, dy + border / 2, w - border, h - border);
+            }
             buffer.painted.set(key, surface);
           } else {
             buffer.painted.delete(key);
@@ -170,7 +224,7 @@ export default function SaveMapTerrain({ width, height, blockSize, worldX, world
     buffer.viewLeft = viewLeft;
     buffer.viewTop = viewTop;
     buffer.chunks = chunks;
-  }, [width, height, pixelRatio, blockSize, worldX, worldZ, chunks, slopeMode, images]);
+  }, [width, height, pixelRatio, blockSize, worldX, worldZ, chunks, displayMode, heightRange, showSlimeChunks, slopeMode, images]);
 
   return (
     <canvas

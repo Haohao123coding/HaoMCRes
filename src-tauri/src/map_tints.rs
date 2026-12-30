@@ -1,3 +1,4 @@
+use crate::java_random::JavaRandom;
 use serde::Deserialize;
 use std::sync::LazyLock;
 
@@ -113,44 +114,25 @@ pub fn multiply_rgb(base: u32, tint: u32) -> u32 {
     })
 }
 
-const JAVA_MULTIPLIER: u64 = 0x5deece66d;
-const JAVA_MASK: u64 = (1 << 48) - 1;
-
-fn random_bits(state: &mut u64, bits: u32) -> u32 {
-    *state = (state.wrapping_mul(JAVA_MULTIPLIER).wrapping_add(11)) & JAVA_MASK;
-    (*state >> (48 - bits)) as u32
-}
-
-fn permutation(state: &mut u64) -> [u8; 256] {
+fn permutation(random: &mut JavaRandom) -> [u8; 256] {
     // The game draws three doubles for offsets even when sampling without offsets.
     for _ in 0..6 {
-        random_bits(state, 26);
+        random.next_bits(26);
     }
     let mut values = std::array::from_fn(|i| i as u8);
     for index in 0..256 {
-        let span = (256 - index) as u32;
-        let offset = if span.is_power_of_two() {
-            (u64::from(span) * u64::from(random_bits(state, 31)) >> 31) as u32
-        } else {
-            loop {
-                let bits = random_bits(state, 31);
-                let value = bits % span;
-                if bits - value + span - 1 <= i32::MAX as u32 {
-                    break value;
-                }
-            }
-        };
+        let offset = random.next_int((256 - index) as u32);
         values.swap(index, index + offset as usize);
     }
     values
 }
 
 static MODERN_SWAMP: LazyLock<[[u8; 256]; 3]> = LazyLock::new(|| {
-    let mut state = 3456 ^ JAVA_MULTIPLIER;
-    std::array::from_fn(|_| permutation(&mut state))
+    let mut random = JavaRandom::new(3456);
+    std::array::from_fn(|_| permutation(&mut random))
 });
 static LEGACY_SWAMP: LazyLock<[u8; 256]> =
-    LazyLock::new(|| permutation(&mut (2345 ^ JAVA_MULTIPLIER)));
+    LazyLock::new(|| permutation(&mut JavaRandom::new(2345)));
 
 fn swamp_grass_color(x: i32, z: i32, modern: bool) -> u32 {
     let (x, z) = (f64::from(x) * 0.0225, f64::from(z) * 0.0225);

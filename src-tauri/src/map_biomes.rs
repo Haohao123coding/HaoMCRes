@@ -1,4 +1,5 @@
 use crate::{
+    java_random::JavaRandom,
     map_dimensions::region_path,
     map_textures::{ColorSample, MapTextures},
     saves::{level_path, read_level_bytes},
@@ -23,6 +24,7 @@ const MAX_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapChunkSurface {
+    slime_chunk: Option<bool>,
     biomes: Vec<Option<String>>,
     colors: Vec<Option<u32>>,
     surface_heights: Vec<Option<i32>>,
@@ -386,10 +388,18 @@ struct LegacyLevel {
 #[derive(Deserialize)]
 struct LegacySeed {
     #[serde(rename = "WorldGenSettings")]
-    settings: GenerationSettings,
+    settings: Option<GenerationSettings>,
+    #[serde(rename = "RandomSeed")]
+    random_seed: Option<i64>,
 }
 
-fn biome_seed(world: &Path, level: &Path) -> Option<i64> {
+#[derive(Clone, Copy)]
+struct MapSeeds {
+    world: i64,
+    biome: i64,
+}
+
+fn map_seeds(world: &Path, level: &Path) -> Option<MapSeeds> {
     let seed = read_level_bytes(&world.join("data/minecraft/world_gen_settings.dat"))
         .ok()
         .and_then(|bytes| fastnbt::from_bytes::<SavedGenerationSettings>(&bytes).ok())
@@ -397,10 +407,26 @@ fn biome_seed(world: &Path, level: &Path) -> Option<i64> {
         .or_else(|| {
             let bytes = read_level_bytes(level).ok()?;
             let file: LegacyLevel = fastnbt::from_bytes(&bytes).ok()?;
-            Some(file.data.settings.seed)
+            file.data
+                .settings
+                .map(|settings| settings.seed)
+                .or(file.data.random_seed)
         })?;
     let hash = Sha256::digest(seed.to_le_bytes());
-    Some(i64::from_le_bytes(hash[..8].try_into().ok()?))
+    Some(MapSeeds {
+        world: seed,
+        biome: i64::from_le_bytes(hash[..8].try_into().ok()?),
+    })
+}
+
+fn is_slime_chunk(world_seed: i64, x: i32, z: i32) -> bool {
+    // Java overflows each int product before widening. Only z² uses a long multiplier.
+    let seed = world_seed
+        .wrapping_add(i64::from(x.wrapping_mul(x).wrapping_mul(4_987_142)))
+        .wrapping_add(i64::from(x.wrapping_mul(5_947_611)))
+        .wrapping_add(i64::from(z.wrapping_mul(z)) * 4_392_871)
+        .wrapping_add(i64::from(z.wrapping_mul(389_711)));
+    JavaRandom::new(seed ^ 987_234_911).next_int(10) == 0
 }
 
 fn next_seed(seed: i64, salt: i64) -> i64 {
@@ -516,11 +542,11 @@ pub fn read_map_surfaces(
     let level = level_path(instance, save_folder)?;
     let world = level.parent().unwrap();
     let region = region_path(world, dimension)?;
-    let seed = biome_seed(world, &level);
+    let seeds = map_seeds(world, &level);
     Ok(chunks
         .iter()
         .map(|&[x, z]| {
-            read_map_surface(&region, [x, z], seed, sample_step, client_jar, textures)
+            read_map_surface(&region, [x, z], seeds, sample_step, client_jar, textures)
                 .map_err(|error| error.to_string())
         })
         .collect())
@@ -529,7 +555,7 @@ pub fn read_map_surfaces(
 fn read_map_surface(
     region: &Path,
     [chunk_x, chunk_z]: [i32; 2],
-    seed: Option<i64>,
+    seeds: Option<MapSeeds>,
     sample_step: usize,
     client_jar: Option<&Path>,
     textures: &MapTextures,
@@ -555,7 +581,7 @@ fn read_map_surface(
             .entry(position)
             .or_insert_with(|| {
                 let direct = position.map(|coordinate| coordinate.div_euclid(4));
-                let nearest = seed.map_or(direct, |seed| closest_sample(position, seed));
+                let nearest = seeds.map_or(direct, |seeds| closest_sample(position, seeds.biome));
                 if let Some(biome) = sample_biome(&mut neighbors, region, origin, nearest) {
                     return Some(biome.into());
                 }
@@ -657,6 +683,7 @@ fn read_map_surface(
             .collect()
     };
     Ok(Some(MapChunkSurface {
+        slime_chunk: seeds.map(|seeds| is_slime_chunk(seeds.world, chunk_x, chunk_z)),
         biomes,
         colors,
         north_height_deltas: deltas(north_heights),
@@ -670,7 +697,10 @@ fn read_map_surface(
 mod tests {
     use super::*;
     use fastnbt::Value;
-    use flate2::{Compression, write::ZlibEncoder};
+    use flate2::{
+        Compression,
+        write::{GzEncoder, ZlibEncoder},
+    };
     use std::{fs, io::Write};
 
     fn compound<const N: usize>(fields: [(&str, Value); N]) -> Value {
@@ -680,6 +710,57 @@ mod tests {
                 .map(|(key, value)| (key.to_owned(), value))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn slime_chunks_match_java_random_at_signed_and_distant_coordinates() {
+        // Reference results from java.util.Random.nextInt(10) on chunk coordinates.
+        for (seed, x, z, expected) in [
+            (0, -2, 0, true),
+            (0, -1, 0, false),
+            (15, -1, 0, true),
+            (123456789, -3, -2, true),
+            (-813526070230352607, -1799992, 1789623, true),
+            (-813526070230352607, -1799991, 1789623, false),
+            (i64::MAX, 1, 2, true),
+            (i64::MIN, 1, -3, true),
+        ] {
+            assert_eq!(is_slime_chunk(seed, x, z), expected, "{seed}: {x}, {z}");
+        }
+    }
+
+    fn write_settings(path: &Path, value: Value) {
+        let mut encoder = GzEncoder::new(File::create(path).unwrap(), Compression::default());
+        encoder
+            .write_all(&fastnbt::to_bytes(&value).unwrap())
+            .unwrap();
+        encoder.finish().unwrap();
+    }
+
+    #[test]
+    fn reads_original_world_seed_from_new_and_old_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = dir.path();
+        let level = world.join("level.dat");
+        assert!(map_seeds(world, &level).is_none());
+        write_settings(
+            &level,
+            compound([("Data", compound([("RandomSeed", Value::Long(-1))]))]),
+        );
+        assert_eq!(map_seeds(world, &level).unwrap().world, -1);
+        let settings = compound([("seed", Value::Long(i64::MAX))]);
+        write_settings(
+            &level,
+            compound([("Data", compound([("WorldGenSettings", settings)]))]),
+        );
+        assert_eq!(map_seeds(world, &level).unwrap().world, i64::MAX);
+        let data = world.join("data/minecraft");
+        fs::create_dir_all(&data).unwrap();
+        write_settings(
+            &data.join("world_gen_settings.dat"),
+            compound([("data", compound([("seed", Value::Long(0))]))]),
+        );
+        assert_eq!(map_seeds(world, &level).unwrap().world, 0);
     }
 
     #[test]
@@ -970,6 +1051,7 @@ mod tests {
         .unwrap()
         .unwrap()
         .unwrap();
+        assert_eq!(map.slime_chunk, None);
         let biomes = map.biomes;
         assert_eq!(biomes.len(), COLUMN_COUNT);
         assert_eq!(biomes[0].as_deref(), Some(names[0]));
@@ -1039,6 +1121,26 @@ mod tests {
         assert_eq!(with_neighbors.northwest_height_deltas[0], 4);
         assert_eq!(with_neighbors.northwest_height_deltas[1], 2);
         assert_eq!(with_neighbors.northwest_height_deltas[CHUNK_SIDE], 4);
+
+        write_settings(
+            &game.path().join("saves/Example/level.dat"),
+            compound([("Data", compound([("RandomSeed", Value::Long(15))]))]),
+        );
+        for step in [1, 2] {
+            let tiles = read_map_surfaces(
+                game.path(),
+                "Example",
+                "minecraft:overworld",
+                &[[-1, 0], [-2, 0]],
+                step,
+                None,
+                &textures,
+            )
+            .unwrap();
+            let json = serde_json::to_value(&tiles).unwrap();
+            assert_eq!(json[0]["Ok"]["slimeChunk"], true);
+            assert_eq!(json[1]["Ok"]["slimeChunk"], false);
+        }
 
         region_data.truncate(8192);
         fs::write(region_file, region_data).unwrap();

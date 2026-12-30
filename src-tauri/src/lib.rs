@@ -1,4 +1,5 @@
 mod client_jar;
+mod java_random;
 mod map_biomes;
 mod map_dimensions;
 mod map_textures;

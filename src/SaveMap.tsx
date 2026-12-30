@@ -1,10 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent } from "react";
-import SaveMapTerrain, { type TerrainSlopeMode } from "./SaveMapTerrain";
+import { biomeColor } from "./mapBiomeColors";
+import SaveMapTerrain, { type HeightRange, type MapDisplayMode, type TerrainSlopeMode } from "./SaveMapTerrain";
 import { chunkSide, type MapChunk, useMapChunks } from "./useMapChunks";
 
 type MapPoint = { x: number; z: number };
 
+const defaultHeightRange = { min: 0, max: 256 };
 const initialBlockSize = 16;
 const minBlockSize = 0.5;
 const maxBlockSize = 128;
@@ -21,6 +23,49 @@ const keyboardSteps = new Map<string, MapPoint>([
   ["ArrowUp", { x: 0, z: -1 }],
   ["ArrowDown", { x: 0, z: 1 }],
 ]);
+
+function HeightRangeControls({ range, onApply }: {
+  range: HeightRange;
+  onApply: (range: HeightRange) => void;
+}) {
+  const [{ min, max, error }, setFields] = useState({
+    min: String(range.min), max: String(range.max), error: "",
+  });
+
+  function applyRange() {
+    const low = Number(min);
+    const high = Number(max);
+    const error = !min || !max || !Number.isSafeInteger(low) || !Number.isSafeInteger(high)
+      ? "上下限需填写整数"
+      : low >= high ? "下限必须小于上限" : "";
+    setFields({ min, max, error });
+    if (!error && (low !== range.min || high !== range.max)) onApply({ min: low, max: high });
+  }
+
+  function resetRange() {
+    setFields({ min: String(defaultHeightRange.min), max: String(defaultHeightRange.max), error: "" });
+    onApply(defaultHeightRange);
+  }
+
+  return (
+    <div className="resource-preview-controls save-map-height-range" role="group" aria-label="地形高度范围">
+      <label>
+        下限
+        <input type="number" value={min} onChange={(event) => setFields({ min: event.currentTarget.value, max, error: "" })} />
+      </label>
+      <span className="save-map-height-scale" aria-hidden="true" />
+      <label>
+        上限
+        <input type="number" value={max} onChange={(event) => setFields({ min, max: event.currentTarget.value, error: "" })} />
+      </label>
+      <div className="save-map-height-actions">
+        <button type="button" onClick={applyRange}>应用</button>
+        <button type="button" title="重置地形高度范围" onClick={resetRange}>重置</button>
+      </div>
+      {error && <span role="alert">{error}</span>}
+    </div>
+  );
+}
 
 export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, saveFolder, biomeNames, clientJarPath, open, onOpenChange }: {
   spawnX: number;
@@ -40,7 +85,12 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
   });
   const [dimensions, setDimensions] = useState(() => [...dimensionNames.keys()]);
   const [dimensionError, setDimensionError] = useState(false);
-  const [slopeMode, setSlopeMode] = useState<TerrainSlopeMode>(2);
+  const [displayMode, setDisplayMode] = useState<MapDisplayMode>("blocks");
+  const [showSlimeChunks, setShowSlimeChunks] = useState(false);
+  const [heightRange, setHeightRange] = useState(defaultHeightRange);
+  const terrainSlope = useState<TerrainSlopeMode>(2);
+  const biomeSlope = useState<TerrainSlopeMode>(0);
+  const [slopeMode, setSlopeMode] = displayMode === "biomes" ? biomeSlope : terrainSlope;
   const [pointer, setPointer] = useState<MapPoint | null>(null);
   const [copyStatus, setCopyStatus] = useState("");
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -226,6 +276,13 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
   const sampleStep = blockSize < 2 ? 2 : 1;
   const compactTiles = chunkSide * blockSize < 24;
   const mapChunks = useMapChunks(instancePath, saveFolder, dimension, sampleStep, open, visibleChunks, clientJarPath);
+  const slimeUnavailable = useMemo(() => {
+    if (dimension !== "minecraft:overworld") return "仅主世界可用";
+    for (const tile of mapChunks.values()) {
+      if (tile && tile !== "error") return tile.slimeChunk === null ? "无法读取世界种子" : "";
+    }
+    return "";
+  }, [dimension, mapChunks]);
   const chunkX = Math.floor(x / chunkSide);
   const chunkZ = Math.floor(z / chunkSide);
   const chunkKey = `${chunkX},${chunkZ}`;
@@ -240,7 +297,7 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
   const y = surface?.surfaceHeights[sample];
   const sampleOffset = Math.floor(blocksPerSample / 2);
   const approximateY = localX % blocksPerSample !== sampleOffset || localZ % blocksPerSample !== sampleOffset;
-  const biomeName = biome && biomeNames ? (biomeNames[`biome.${biome.replace(/[:/]/g, ".")}`] || biome) : null;
+  const biomeName = biome ? (biomeNames?.[`biome.${biome.replace(/[:/]/g, ".")}`] || biome) : null;
   const dimensionOptions = new Set([...dimensions, spawnDimension, dimension]);
   let loadingIndicators = 0;
 
@@ -261,6 +318,14 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
             {[...dimensionOptions].map((id) => (
               <option key={id} value={id}>{dimensionNames.get(id) ?? id}</option>
             ))}
+          </select>
+        </label>
+        <label>
+          模式
+          <select value={displayMode} onChange={(event) => setDisplayMode(event.currentTarget.value as MapDisplayMode)}>
+            <option value="blocks">方块</option>
+            <option value="height">地形高度</option>
+            <option value="biomes">生物群系</option>
           </select>
         </label>
         <label>
@@ -285,6 +350,22 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
         <span role="status">{copyStatus}</span>
         {dimensionError && <span role="status">无法读取存档维度列表</span>}
       </form>
+      {displayMode === "height" ? (
+        <HeightRangeControls range={heightRange} onApply={setHeightRange} />
+      ) : (
+        <div className="resource-preview-controls">
+          <label>
+            <input
+              type="checkbox"
+              checked={showSlimeChunks && !slimeUnavailable}
+              disabled={!!slimeUnavailable}
+              onChange={(event) => setShowSlimeChunks(event.currentTarget.checked)}
+            />
+            显示史莱姆区块
+          </label>
+          {slimeUnavailable && <span role="status">{slimeUnavailable}</span>}
+        </div>
+      )}
       <div
         ref={preview}
         className="resource-preview-viewport"
@@ -307,6 +388,9 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
             worldX={worldX}
             worldZ={worldZ}
             chunks={mapChunks}
+            displayMode={displayMode}
+            heightRange={heightRange}
+            showSlimeChunks={displayMode !== "height" && showSlimeChunks && !slimeUnavailable}
             slopeMode={slopeMode}
           />
         )}
@@ -337,7 +421,18 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
         )}
         <div className="resource-preview-readout">
           <span>X: {x}{y != null ? `　Y: ${approximateY ? "≈" : ""}${y}` : ""}　Z: {z}</span>
-          {biomeName && <span>{biomeName}</span>}
+          {biomeName && (
+            <span>
+              {displayMode === "biomes" && biome && (
+                <span
+                  className="save-map-biome-color"
+                  aria-hidden="true"
+                  style={{ backgroundColor: `#${biomeColor(biome).toString(16).padStart(6, "0")}` }}
+                />
+              )}
+              {biomeName}
+            </span>
+          )}
           {chunk === "error" && <span>区块读取失败</span>}
         </div>
       </div>
