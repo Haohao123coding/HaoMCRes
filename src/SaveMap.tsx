@@ -24,6 +24,43 @@ const keyboardSteps = new Map<string, MapPoint>([
   ["ArrowDown", { x: 0, z: 1 }],
 ]);
 
+function BiomeHeightControls({ value, onApply }: {
+  value: number | null;
+  onApply: (y: number | null) => void;
+}) {
+  const [fixed, setFixed] = useState(value !== null);
+  const [draft, setDraft] = useState(String(value ?? 64));
+
+  return (
+    <form className="save-map-biome-height" onSubmit={(event) => {
+      event.preventDefault();
+      if (fixed) onApply(Number(draft));
+    }}>
+      <label>
+        高度
+        <select value={fixed ? "fixed" : "surface"} onChange={(event) => {
+          const useFixed = event.currentTarget.value === "fixed";
+          setFixed(useFixed);
+          if (!useFixed) onApply(null);
+        }}>
+          <option value="surface">高度图</option>
+          <option value="fixed">指定高度</option>
+        </select>
+      </label>
+      {fixed && (
+        <>
+          <label>
+            Y
+            <input type="number" required min={-2048} max={2047} step={1}
+              value={draft} onChange={(event) => setDraft(event.currentTarget.value)} />
+          </label>
+          <button type="submit">应用</button>
+        </>
+      )}
+    </form>
+  );
+}
+
 function HeightRangeControls({ range, onApply }: {
   range: HeightRange;
   onApply: (range: HeightRange) => void;
@@ -88,6 +125,7 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
   const [displayMode, setDisplayMode] = useState<MapDisplayMode>("blocks");
   const [showSlimeChunks, setShowSlimeChunks] = useState(false);
   const [heightRange, setHeightRange] = useState(defaultHeightRange);
+  const [fixedBiomeY, setFixedBiomeY] = useState<number | null>(null);
   const terrainSlope = useState<TerrainSlopeMode>(2);
   const biomeSlope = useState<TerrainSlopeMode>(0);
   const [slopeMode, setSlopeMode] = displayMode === "biomes" ? biomeSlope : terrainSlope;
@@ -275,7 +313,8 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
   }, [size.width, size.height, minX, maxX, minZ, maxZ]);
   const sampleStep = blockSize < 2 ? 2 : 1;
   const compactTiles = chunkSide * blockSize < 24;
-  const mapChunks = useMapChunks(instancePath, saveFolder, dimension, sampleStep, open, visibleChunks, clientJarPath);
+  const biomeY = displayMode === "biomes" ? fixedBiomeY : null;
+  const mapChunks = useMapChunks(instancePath, saveFolder, dimension, sampleStep, open, visibleChunks, clientJarPath, biomeY);
   const slimeUnavailable = useMemo(() => {
     if (dimension !== "minecraft:overworld") return "仅主世界可用";
     for (const tile of mapChunks.values()) {
@@ -294,9 +333,10 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
   const blocksPerSample = chunkSide / sampleSide;
   const sample = Math.floor(localZ / blocksPerSample) * sampleSide + Math.floor(localX / blocksPerSample);
   const biome = surface?.biomes[sample];
-  const y = surface?.surfaceHeights[sample];
+  const y = biomeY ?? surface?.surfaceHeights[sample];
   const sampleOffset = Math.floor(blocksPerSample / 2);
-  const approximateY = localX % blocksPerSample !== sampleOffset || localZ % blocksPerSample !== sampleOffset;
+  const approximateY = biomeY === null
+    && (localX % blocksPerSample !== sampleOffset || localZ % blocksPerSample !== sampleOffset);
   const biomeName = biome ? (biomeNames?.[`biome.${biome.replace(/[:/]/g, ".")}`] || biome) : null;
   const dimensionOptions = new Set([...dimensions, spawnDimension, dimension]);
   let loadingIndicators = 0;
@@ -354,6 +394,7 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
         <HeightRangeControls range={heightRange} onApply={setHeightRange} />
       ) : (
         <div className="resource-preview-controls">
+          {displayMode === "biomes" && <BiomeHeightControls value={fixedBiomeY} onApply={setFixedBiomeY} />}
           <label>
             <input
               type="checkbox"
@@ -433,6 +474,7 @@ export default function SaveMap({ spawnX, spawnZ, spawnDimension, instancePath, 
               {biomeName}
             </span>
           )}
+          {biomeY !== null && surface && !biome && <span>该高度无生物群系数据</span>}
           {chunk === "error" && <span>区块读取失败</span>}
         </div>
       </div>

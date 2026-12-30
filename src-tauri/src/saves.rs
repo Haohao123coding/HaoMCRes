@@ -49,6 +49,7 @@ impl Difficulty {
 #[serde(rename_all = "camelCase")]
 pub struct SaveDetails {
     name: Option<String>,
+    seed: Option<String>,
     version: Option<String>,
     data_version: Option<i32>,
     game_mode: Option<i32>,
@@ -89,6 +90,8 @@ struct LevelFile {
 #[serde(rename_all = "PascalCase")]
 struct LevelData {
     level_name: Option<String>,
+    world_gen_settings: Option<GenerationSettings>,
+    random_seed: Option<i64>,
     version: Option<LevelVersion>,
     data_version: Option<i32>,
     game_type: Option<i32>,
@@ -109,6 +112,38 @@ struct LevelData {
     time: Option<i64>,
     last_played: Option<i64>,
     was_modded: Option<i8>,
+}
+
+#[derive(Deserialize)]
+struct GenerationSettings {
+    seed: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct SavedGenerationSettings {
+    data: GenerationSettings,
+}
+
+impl LevelData {
+    fn legacy_seed(&self) -> Option<i64> {
+        self.world_gen_settings
+            .as_ref()
+            .and_then(|settings| settings.seed)
+            .or(self.random_seed)
+    }
+}
+
+fn generation_seed(world: &Path) -> Option<i64> {
+    let bytes = read_level_bytes(&world.join("data/minecraft/world_gen_settings.dat")).ok()?;
+    let file: SavedGenerationSettings = fastnbt::from_bytes(&bytes).ok()?;
+    file.data.seed
+}
+
+pub(crate) fn read_world_seed(world: &Path, level: &Path) -> Option<i64> {
+    generation_seed(world).or_else(|| {
+        let bytes = read_level_bytes(level).ok()?;
+        parse_level(&bytes).ok()?.data.legacy_seed()
+    })
 }
 
 #[derive(Default, Deserialize)]
@@ -276,6 +311,8 @@ fn world_data_packs(world: &Path) -> io::Result<Vec<WorldPack>> {
 }
 
 fn save_details(data: LevelData, level_path: &Path) -> SaveDetails {
+    let world = level_path.with_file_name("");
+    let seed = generation_seed(&world).or_else(|| data.legacy_seed());
     let settings = data.difficulty_settings.unwrap_or_default();
     let difficulty = settings.difficulty.unwrap_or_else(|| {
         match data.difficulty {
@@ -287,9 +324,10 @@ fn save_details(data: LevelData, level_path: &Path) -> SaveDetails {
         .to_owned()
     });
     let spawn = data.spawn.unwrap_or_default();
-    let world = level_path.with_file_name("");
     SaveDetails {
         name: data.level_name,
+        // Keep all 64 bits when sending seeds to JavaScript.
+        seed: seed.map(|value| value.to_string()),
         version: data.version.and_then(|version| version.name),
         data_version: data.data_version,
         game_mode: data.game_type,
@@ -488,6 +526,7 @@ mod tests {
         writer.finish().unwrap();
 
         let empty = read_save_details(instance.path(), "World").unwrap();
+        assert_eq!(empty.seed, None);
         assert!(empty.resource_packs.unwrap().is_empty());
         assert!(empty.data_packs.unwrap().is_empty());
 

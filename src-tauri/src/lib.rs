@@ -274,6 +274,7 @@ async fn read_map_surfaces(
     dimension: String,
     chunks: Vec<[i32; 2]>,
     sample_step: usize,
+    biome_y: Option<i32>,
     client_jar_path: Option<String>,
     textures: tauri::State<'_, std::sync::Arc<map_textures::MapTextures>>,
 ) -> Result<Vec<Result<Option<map_biomes::MapChunkSurface>, String>>, String> {
@@ -285,6 +286,7 @@ async fn read_map_surfaces(
             &dimension,
             &chunks,
             sample_step,
+            biome_y,
             client_jar_path.as_deref().map(std::path::Path::new),
             &textures,
         )

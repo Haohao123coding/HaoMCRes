@@ -439,6 +439,14 @@ body {
   border-color: currentColor;
 }
 
+.save-map-biome-height {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: inherit;
+}
+
+.save-map-biome-height input,
 .save-map-height-range input {
   inline-size: 3.75rem;
 }

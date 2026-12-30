@@ -29,6 +29,14 @@ type ChunkScope = {
   unavailable: Map<string, null | "error">;
 };
 
+function createChunkScope(): ChunkScope {
+  return {
+    detailed: { cache: new Map(), pending: new Set() },
+    overview: { cache: new Map(), pending: new Set() },
+    unavailable: new Map(),
+  };
+}
+
 function retainRecentChunks<T>(cache: Map<string, T>, visibleKeys: Set<string>, limit: number) {
   if (cache.size <= limit) return;
   for (const key of cache.keys()) {
@@ -45,12 +53,11 @@ export function useMapChunks(
   open: boolean,
   visible: MapChunk[],
   clientJarPath: string | null | undefined,
+  biomeY: number | null,
 ) {
-  const scope = useMemo<ChunkScope>(() => ({
-    detailed: { cache: new Map(), pending: new Set() },
-    overview: { cache: new Map(), pending: new Set() },
-    unavailable: new Map(),
-  }), [instancePath, saveFolder, dimension, clientJarPath]);
+  // Keep the surface cache when viewing a slice, but only retain one fixed Y.
+  const surfaceScope = useMemo(createChunkScope, [instancePath, saveFolder, dimension, clientJarPath]);
+  const scope = useMemo(() => biomeY === null ? surfaceScope : createChunkScope(), [surfaceScope, biomeY]);
   const inFlight = useRef(new Set<Promise<void>>());
   const [snapshot, setSnapshot] = useState<{ scope: ChunkScope; chunks: ReadonlyMap<string, MapChunkResult> }>();
 
@@ -101,7 +108,8 @@ export function useMapChunks(
           dimension,
           chunks: batch.map(({ x, z }) => [x, z]),
           sampleStep,
-          clientJarPath,
+          biomeY,
+          clientJarPath: biomeY === null ? clientJarPath : null,
         }).then((results) => {
           batch.forEach(({ key }, index) => {
             const result = results[index];
@@ -138,7 +146,7 @@ export function useMapChunks(
       active = false;
       window.clearTimeout(timer);
     };
-  }, [scope, instancePath, saveFolder, dimension, sampleStep, open, visible, clientJarPath]);
+  }, [scope, instancePath, saveFolder, dimension, sampleStep, open, visible, clientJarPath, biomeY]);
 
   return snapshot?.scope === scope ? snapshot.chunks : emptyChunks;
 }

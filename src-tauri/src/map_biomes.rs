@@ -2,7 +2,7 @@ use crate::{
     java_random::JavaRandom,
     map_dimensions::region_path,
     map_textures::{ColorSample, MapTextures},
-    saves::{level_path, read_level_bytes},
+    saves::{level_path, read_world_seed},
 };
 use fastnbt::LongArray;
 use flate2::read::{GzDecoder, ZlibDecoder};
@@ -369,30 +369,6 @@ fn read_chunk(region: &Path, chunk_x: i32, chunk_z: i32) -> io::Result<Option<Ch
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-#[derive(Deserialize)]
-struct GenerationSettings {
-    seed: i64,
-}
-
-#[derive(Deserialize)]
-struct SavedGenerationSettings {
-    data: GenerationSettings,
-}
-
-#[derive(Deserialize)]
-struct LegacyLevel {
-    #[serde(rename = "Data")]
-    data: LegacySeed,
-}
-
-#[derive(Deserialize)]
-struct LegacySeed {
-    #[serde(rename = "WorldGenSettings")]
-    settings: Option<GenerationSettings>,
-    #[serde(rename = "RandomSeed")]
-    random_seed: Option<i64>,
-}
-
 #[derive(Clone, Copy)]
 struct MapSeeds {
     world: i64,
@@ -400,18 +376,7 @@ struct MapSeeds {
 }
 
 fn map_seeds(world: &Path, level: &Path) -> Option<MapSeeds> {
-    let seed = read_level_bytes(&world.join("data/minecraft/world_gen_settings.dat"))
-        .ok()
-        .and_then(|bytes| fastnbt::from_bytes::<SavedGenerationSettings>(&bytes).ok())
-        .map(|file| file.data.seed)
-        .or_else(|| {
-            let bytes = read_level_bytes(level).ok()?;
-            let file: LegacyLevel = fastnbt::from_bytes(&bytes).ok()?;
-            file.data
-                .settings
-                .map(|settings| settings.seed)
-                .or(file.data.random_seed)
-        })?;
+    let seed = read_world_seed(world, level)?;
     let hash = Sha256::digest(seed.to_le_bytes());
     Some(MapSeeds {
         world: seed,
@@ -530,10 +495,15 @@ pub fn read_map_surfaces(
     dimension: &str,
     chunks: &[[i32; 2]],
     sample_step: usize,
+    biome_y: Option<i32>,
     client_jar: Option<&Path>,
     textures: &MapTextures,
 ) -> io::Result<Vec<Result<Option<MapChunkSurface>, String>>> {
-    if chunks.len() > 64 || !matches!(sample_step, 1 | 2) {
+    // Each section has 16 blocks and its saved Y index is a signed byte.
+    if chunks.len() > 64
+        || !matches!(sample_step, 1 | 2)
+        || biome_y.is_some_and(|y| !(-2048..=2047).contains(&y))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid map batch",
@@ -546,8 +516,16 @@ pub fn read_map_surfaces(
     Ok(chunks
         .iter()
         .map(|&[x, z]| {
-            read_map_surface(&region, [x, z], seeds, sample_step, client_jar, textures)
-                .map_err(|error| error.to_string())
+            read_map_surface(
+                &region,
+                [x, z],
+                seeds,
+                sample_step,
+                biome_y,
+                client_jar,
+                textures,
+            )
+            .map_err(|error| error.to_string())
         })
         .collect())
 }
@@ -557,6 +535,7 @@ fn read_map_surface(
     [chunk_x, chunk_z]: [i32; 2],
     seeds: Option<MapSeeds>,
     sample_step: usize,
+    biome_y: Option<i32>,
     client_jar: Option<&Path>,
     textures: &MapTextures,
 ) -> io::Result<Option<MapChunkSurface>> {
@@ -604,14 +583,32 @@ fn read_map_surface(
             })
         })
         .collect::<Vec<_>>();
-    let biomes = columns
-        .iter()
-        .map(|column| {
-            let column = (*column)?;
-            let [x, y, z] = column.position;
-            biome_at([x, column.water_y.unwrap_or(y), z]).map(|biome| biome.to_string())
-        })
-        .collect();
+    let biomes = if let Some(y) = biome_y {
+        // Don't clamp an out-of-world slice to the closest saved biome layer.
+        if chunk
+            .section(y.div_euclid(16))
+            .is_some_and(|section| section.biomes.is_some())
+        {
+            positions
+                .clone()
+                .map(|(x, z)| {
+                    biome_at([chunk_x * 16 + x as i32, y, chunk_z * 16 + z as i32])
+                        .map(|biome| biome.to_string())
+                })
+                .collect()
+        } else {
+            vec![None; sample_count]
+        }
+    } else {
+        columns
+            .iter()
+            .map(|column| {
+                let column = (*column)?;
+                let [x, y, z] = column.position;
+                biome_at([x, column.water_y.unwrap_or(y), z]).map(|biome| biome.to_string())
+            })
+            .collect()
+    };
     let (colors, water_colors) = textures.colors(client_jar, columns.into_iter(), biome_at);
     let water = water_colors.iter().any(Option::is_some).then(|| {
         water_colors
@@ -740,20 +737,28 @@ mod tests {
     #[test]
     fn reads_original_world_seed_from_new_and_old_saves() {
         let dir = tempfile::tempdir().unwrap();
-        let world = dir.path();
+        let path = dir.path().join("saves/Example");
+        let world = path.as_path();
+        fs::create_dir_all(world).unwrap();
+        let displayed_seed = || {
+            let details = crate::saves::read_save_details(dir.path(), "Example").unwrap();
+            serde_json::to_value(details).unwrap()["seed"].clone()
+        };
         let level = world.join("level.dat");
         assert!(map_seeds(world, &level).is_none());
         write_settings(
             &level,
-            compound([("Data", compound([("RandomSeed", Value::Long(-1))]))]),
+            compound([("Data", compound([("RandomSeed", Value::Long(i64::MIN))]))]),
         );
-        assert_eq!(map_seeds(world, &level).unwrap().world, -1);
+        assert_eq!(map_seeds(world, &level).unwrap().world, i64::MIN);
+        assert_eq!(displayed_seed(), "-9223372036854775808");
         let settings = compound([("seed", Value::Long(i64::MAX))]);
         write_settings(
             &level,
             compound([("Data", compound([("WorldGenSettings", settings)]))]),
         );
         assert_eq!(map_seeds(world, &level).unwrap().world, i64::MAX);
+        assert_eq!(displayed_seed(), "9223372036854775807");
         let data = world.join("data/minecraft");
         fs::create_dir_all(&data).unwrap();
         write_settings(
@@ -761,6 +766,7 @@ mod tests {
             compound([("data", compound([("seed", Value::Long(0))]))]),
         );
         assert_eq!(map_seeds(world, &level).unwrap().world, 0);
+        assert_eq!(displayed_seed(), "0");
     }
 
     #[test]
@@ -1044,6 +1050,7 @@ mod tests {
             &[[-1, 0]],
             1,
             None,
+            None,
             &textures,
         )
         .unwrap()
@@ -1068,12 +1075,46 @@ mod tests {
         assert_eq!(map.northwest_height_deltas[0], 0);
         assert_eq!(map.northwest_height_deltas[CHUNK_SIDE * 2 + 1], -3);
 
+        // The upper section is glass with a river biome. The heightmap skips
+        // the glass, while a fixed Y must sample it, even over air columns.
+        for step in [1, 2] {
+            let slice = |y| {
+                read_map_surfaces(
+                    game.path(),
+                    "Example",
+                    "minecraft:overworld",
+                    &[[-1, 0]],
+                    step,
+                    Some(y),
+                    None,
+                    &textures,
+                )
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            };
+            let below = slice(-1);
+            let above = slice(0);
+            assert_eq!(below.biomes[0].as_deref(), Some(names[0]));
+            assert!(
+                above
+                    .biomes
+                    .iter()
+                    .all(|id| id.as_deref() == Some(names[1]))
+            );
+            assert_eq!(above.surface_heights, below.surface_heights);
+            assert_eq!(above.north_height_deltas, below.north_height_deltas);
+            assert!(slice(16).biomes.iter().all(Option::is_none));
+        }
+
         // The north row reaches into another region at negative chunk coordinates.
         let mut north_region = region_data.clone();
         north_region[124..128].fill(0);
         north_region[4092..4096].copy_from_slice(&[0, 0, 2, 1]);
         fs::write(region.join("r.-1.-1.mca"), north_region).unwrap();
-        let with_north = read_map_surface(&region, [-1, 0], None, 1, None, &textures)
+        let with_north = read_map_surface(&region, [-1, 0], None, 1, None, None, &textures)
             .unwrap()
             .unwrap();
         assert_eq!(with_north.north_height_deltas[1], 6);
@@ -1084,6 +1125,7 @@ mod tests {
             "minecraft:overworld",
             &[[-1, 0], [-2, 0]],
             2,
+            None,
             None,
             &textures,
         )
@@ -1100,11 +1142,11 @@ mod tests {
         assert_eq!(tile.northwest_height_deltas[0], 0);
         assert!(overview[1].as_ref().unwrap().is_none());
         assert_eq!(
-            read_map_surface(&region, [-2, 0], None, 1, None, &textures).unwrap(),
+            read_map_surface(&region, [-2, 0], None, 1, None, None, &textures).unwrap(),
             None
         );
         assert_eq!(
-            read_map_surface(&region, [0, 0], None, 1, None, &textures).unwrap(),
+            read_map_surface(&region, [0, 0], None, 1, None, None, &textures).unwrap(),
             None
         );
 
@@ -1115,7 +1157,7 @@ mod tests {
         let mut north_region = fs::read(&north_file).unwrap();
         north_region[4088..4092].copy_from_slice(&[0, 0, 2, 1]);
         fs::write(north_file, north_region).unwrap();
-        let with_neighbors = read_map_surface(&region, [-1, 0], None, 1, None, &textures)
+        let with_neighbors = read_map_surface(&region, [-1, 0], None, 1, None, None, &textures)
             .unwrap()
             .unwrap();
         assert_eq!(with_neighbors.northwest_height_deltas[0], 4);
@@ -1134,6 +1176,7 @@ mod tests {
                 &[[-1, 0], [-2, 0]],
                 step,
                 None,
+                None,
                 &textures,
             )
             .unwrap();
@@ -1145,7 +1188,7 @@ mod tests {
         region_data.truncate(8192);
         fs::write(region_file, region_data).unwrap();
         assert_eq!(
-            read_map_surface(&region, [-1, 0], None, 1, None, &textures)
+            read_map_surface(&region, [-1, 0], None, 1, None, None, &textures)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::UnexpectedEof

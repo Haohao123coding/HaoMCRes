@@ -11,7 +11,7 @@ const colors = new Map<string, number>([
   ["minecraft:old_growth_birch_forest", 0x589c6c],
   ["minecraft:dark_forest", 0x40511a],
   ["minecraft:pale_garden", 0x9da59a],
-  ["minecraft:dappled_forest", 0x6c934c],
+  ["minecraft:dappled_forest", 0x9a3f35],
   ["minecraft:cherry_grove", 0xf6a6ca],
   ["minecraft:taiga", 0x0b6659],
   ["minecraft:snowy_taiga", 0x31554a],

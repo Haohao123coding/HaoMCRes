@@ -87,6 +87,7 @@ type WorldPack = { path: string; name: string | null; description: string | null
 
 type SaveDetails = {
   name: string | null;
+  seed: string | null;
   version: string | null;
   dataVersion: number | null;
   gameMode: number | null;
@@ -251,6 +252,10 @@ function SaveInfo({ details, folder, instancePath, onEdit, showDebugInfo }: {
           onSave={(value) => save({ field: "name", value })}
         />
       </dd>
+    </Fragment>,
+    <Fragment key="seed">
+      <dt>世界种子</dt>
+      <dd>{details.seed ?? "未知"}</dd>
     </Fragment>,
     <Fragment key="version">
       <dt>游戏版本</dt>
